@@ -2555,6 +2555,466 @@ async discoverMarketplace(
     };
 }
 
+
+@Post('marketplace/listings/:id/negotiate')
+async createMarketplaceNegotiation(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    const u = await user(h);
+
+    if (!b || typeof b!=='object' || Array.isArray(b))
+        fail('Invalid negotiation request');
+
+    const allowed = [
+        'listing_revision','price','note'
+    ];
+
+    for (const key of Object.keys(b)) {
+        if (!allowed.includes(key))
+            fail('Unsupported negotiation field: '+key);
+    }
+
+    if (!Number.isSafeInteger(b.listing_revision) ||
+        b.listing_revision<1 ||
+        b.listing_revision>2147483647)
+        fail('Valid listing revision required');
+
+    const price = num(b.price,0,10000000);
+
+    let note:string|null = null;
+
+    if (b.note!==undefined && b.note!==null) {
+        if (typeof b.note!=='string' ||
+            b.note.trim().length>500 ||
+            b.note.includes('\u0000'))
+            fail('Invalid negotiation note');
+
+        note = b.note.trim() || null;
+    }
+
+    const result = await tx(async c => {
+        const [listing] = await q(`
+            SELECT
+                l.id,l.owner,l.community,
+                l.item,l.price,l.kind,l.status,
+                l.revision,l.negotiable,
+                (
+                    l.expires_at IS NULL
+                    OR l.expires_at>clock_timestamp()
+                ) AS available
+            FROM listings l
+            WHERE l.id=$1
+              AND l.community=$2
+            FOR UPDATE OF l
+        `,[id,u.community],c);
+
+        if (!listing || listing.kind!=='SALE')
+            fail('Sale listing not found',404);
+
+        if (listing.owner===u.id)
+            fail('Cannot purchase your own listing',403);
+
+        if (listing.status!=='OPEN' ||
+            !listing.available)
+            fail('Listing is no longer available',409);
+
+        if (listing.revision!==b.listing_revision)
+            fail('Listing changed. Refresh before submitting an offer',409);
+
+        const [seller] = await q(`
+            SELECT id
+            FROM "User"
+            WHERE id=$1 AND "communityId"=$2
+        `,[listing.owner,u.community],c);
+
+        if (!seller)
+            fail('Seller is unavailable',409);
+
+        if (!listing.negotiable &&
+            price!==listing.price)
+            fail('This listing has a fixed price');
+
+        const expired = await q(`
+            UPDATE marketplace_negotiations
+            SET status='EXPIRED',
+                closed_at=now(),
+                updated_at=now(),
+                revision=revision+1
+            WHERE listing_id=$1
+              AND buyer_id=$2
+              AND status IN ('PENDING','COUNTERED')
+              AND expires_at<=clock_timestamp()
+            RETURNING *
+        `,[id,u.id],c);
+
+        for (const n of expired) {
+            await q(`
+                INSERT INTO marketplace_negotiation_events(
+                    id,negotiation_id,actor_id,
+                    action,previous_status,new_status,
+                    price,note,revision
+                )
+                VALUES(
+                    $1,$2,NULL,
+                    'EXPIRED',
+                    $3,'EXPIRED',
+                    $4,$5,$6
+                )
+            `,[
+                randomUUID(),n.id,
+                n.revision===2?'PENDING':'COUNTERED',
+                n.current_price,
+                'Negotiation deadline exceeded',
+                n.revision
+            ],c);
+
+            await notify(
+                c,n.seller_id,
+                'Purchase offer expired for '+listing.item
+            );
+
+            await notify(
+                c,n.buyer_id,
+                'Purchase offer expired for '+listing.item
+            );
+        }
+
+        const [existing] = await q(`
+            SELECT id
+            FROM marketplace_negotiations
+            WHERE listing_id=$1
+              AND buyer_id=$2
+              AND status IN ('PENDING','COUNTERED')
+        `,[id,u.id],c);
+
+        if (existing)
+            fail('You already have an active negotiation for this listing',409);
+
+        const negotiationId = randomUUID();
+
+        const [created] = await q(`
+            INSERT INTO marketplace_negotiations(
+                id,listing_id,community,
+                buyer_id,seller_id,
+                listing_revision,listing_price,
+                current_price,last_proposed_by,
+                expires_at
+            )
+            VALUES(
+                $1,$2,$3,$4,$5,
+                $6,$7,$8,$4,
+                now()+interval '24 hours'
+            )
+            RETURNING *
+        `,[
+            negotiationId,
+            listing.id,
+            u.community,
+            u.id,
+            listing.owner,
+            listing.revision,
+            listing.price,
+            price
+        ],c);
+
+        await q(`
+            INSERT INTO marketplace_negotiation_events(
+                id,negotiation_id,actor_id,
+                action,previous_status,new_status,
+                price,note,revision
+            )
+            VALUES(
+                $1,$2,$3,
+                'CREATED',NULL,'PENDING',
+                $4,$5,1
+            )
+        `,[
+            randomUUID(),
+            negotiationId,
+            u.id,
+            price,
+            note
+        ],c);
+
+        await notify(
+            c,
+            listing.owner,
+            'New purchase offer for '+listing.item+
+            ': INR '+price
+        );
+
+        return created;
+    });
+
+    await signal();
+
+    return result;
+}
+
+
+@Get('marketplace/negotiations')
+async marketplaceNegotiations(
+    @Headers('authorization') h:string,
+    @Query() query:Record<string,unknown>
+) {
+    const u = await user(h);
+
+    const allowed = [
+        'direction','status','page','limit'
+    ];
+
+    for (const key of Object.keys(query)) {
+        if (!allowed.includes(key) ||
+            typeof query[key]!=='string')
+            fail('Invalid negotiation filter: '+key);
+    }
+
+    const direction = String(
+        query.direction ?? 'ALL'
+    );
+
+    const status = String(
+        query.status ?? 'ALL'
+    );
+
+    if (!['ALL','INCOMING','OUTGOING'].includes(direction))
+        fail('Invalid negotiation direction');
+
+    if (![
+        'ALL','PENDING','COUNTERED','ACCEPTED',
+        'REJECTED','WITHDRAWN','EXPIRED','CANCELLED'
+    ].includes(status))
+        fail('Invalid negotiation status');
+
+    function positiveInteger(
+        key:string,
+        fallback:number,
+        maximum:number
+    ):number {
+        if (query[key]===undefined)
+            return fallback;
+
+        const raw = String(query[key]);
+
+        if (!/^[0-9]+$/.test(raw))
+            fail('Invalid '+key);
+
+        const value = Number(raw);
+
+        if (!Number.isSafeInteger(value) ||
+            value<1 || value>maximum)
+            fail('Invalid '+key);
+
+        return value;
+    }
+
+    const page = positiveInteger(
+        'page',1,100000
+    );
+
+    const limit = positiveInteger(
+        'limit',20,100
+    );
+
+    const [result] = await q(`
+        WITH visible AS (
+            SELECT
+                n.*,
+                l.item,
+                l.status AS listing_status,
+                l.price AS current_listing_price,
+                l.revision AS current_listing_revision,
+                l.negotiable,
+                l.currency,
+                b.name AS buyer_name,
+                s.name AS seller_name,
+                e.status AS exchange_status,
+
+                CASE
+                    WHEN n.buyer_id=$1
+                    THEN 'OUTGOING'
+                    ELSE 'INCOMING'
+                END AS direction,
+
+                (
+                    n.status IN ('PENDING','COUNTERED')
+                    AND n.expires_at<=now()
+                ) AS deadline_passed,
+
+                (
+                    n.listing_revision<>l.revision
+                ) AS listing_changed
+
+            FROM marketplace_negotiations n
+            JOIN listings l ON l.id=n.listing_id
+            JOIN "User" b ON b.id=n.buyer_id
+            JOIN "User" s ON s.id=n.seller_id
+            LEFT JOIN exchanges e ON e.id=n.exchange_id
+
+            WHERE n.community=$2
+              AND l.community=$2
+              AND (
+                  n.buyer_id=$1
+                  OR n.seller_id=$1
+              )
+              AND (
+                  $3='ALL'
+                  OR ($3='INCOMING' AND n.seller_id=$1)
+                  OR ($3='OUTGOING' AND n.buyer_id=$1)
+              )
+              AND (
+                  $4='ALL'
+                  OR n.status=$4
+              )
+        ),
+        paginated AS (
+            SELECT *
+            FROM visible
+            ORDER BY updated_at DESC,id ASC
+            LIMIT $5 OFFSET $6
+        )
+        SELECT
+            (SELECT count(*)::int FROM visible)
+                AS total,
+
+            COALESCE(
+                (
+                    SELECT jsonb_agg(
+                        to_jsonb(p)
+                        ORDER BY updated_at DESC,id ASC
+                    )
+                    FROM paginated p
+                ),
+                '[]'::jsonb
+            ) AS negotiations
+    `,[
+        u.id,u.community,
+        direction,status,
+        limit,(page-1)*limit
+    ]);
+
+    const total = Number(result.total);
+
+    return {
+        negotiations:result.negotiations,
+        pagination:{
+            page,
+            limit,
+            total,
+            total_pages:Math.ceil(total/limit),
+            has_more:page*limit<total
+        },
+        filters:{direction,status}
+    };
+}
+
+
+@Get('marketplace/negotiations/:id')
+async marketplaceNegotiationDetails(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+) {
+    const u = await user(h);
+
+    const [negotiation] = await q(`
+        SELECT
+            n.*,
+            l.item,
+            l.description,
+            l.category,
+            l.item_condition,
+            l.negotiable,
+            l.currency,
+            l.status AS listing_status,
+            l.price AS current_listing_price,
+            l.revision AS current_listing_revision,
+            b.name AS buyer_name,
+            s.name AS seller_name,
+            e.status AS exchange_status,
+
+            CASE
+                WHEN n.buyer_id=$2
+                THEN 'OUTGOING'
+                ELSE 'INCOMING'
+            END AS direction,
+
+            (
+                n.status IN ('PENDING','COUNTERED')
+                AND n.expires_at<=now()
+            ) AS deadline_passed,
+
+            (
+                n.listing_revision<>l.revision
+            ) AS listing_changed
+
+        FROM marketplace_negotiations n
+        JOIN listings l ON l.id=n.listing_id
+        JOIN "User" b ON b.id=n.buyer_id
+        JOIN "User" s ON s.id=n.seller_id
+        LEFT JOIN exchanges e ON e.id=n.exchange_id
+
+        WHERE n.id=$1
+          AND n.community=$3
+          AND l.community=$3
+          AND (
+              n.buyer_id=$2
+              OR n.seller_id=$2
+          )
+    `,[id,u.id,u.community]);
+
+    if (!negotiation)
+        fail('Negotiation not found',404);
+
+    return negotiation;
+}
+
+
+@Get('marketplace/negotiations/:id/history')
+async marketplaceNegotiationHistory(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+) {
+    const u = await user(h);
+
+    const [negotiation] = await q(`
+        SELECT n.id
+        FROM marketplace_negotiations n
+        JOIN listings l ON l.id=n.listing_id
+        WHERE n.id=$1
+          AND n.community=$2
+          AND l.community=$2
+          AND (
+              n.buyer_id=$3
+              OR n.seller_id=$3
+          )
+    `,[id,u.community,u.id]);
+
+    if (!negotiation)
+        fail('Negotiation not found',404);
+
+    return q(`
+        SELECT
+            ev.id,
+            ev.negotiation_id,
+            ev.actor_id,
+            COALESCE(a.name,'System') AS actor_name,
+            ev.action,
+            ev.previous_status,
+            ev.new_status,
+            ev.price,
+            ev.note,
+            ev.revision,
+            ev.created_at
+        FROM marketplace_negotiation_events ev
+        LEFT JOIN "User" a ON a.id=ev.actor_id
+        WHERE ev.negotiation_id=$1
+        ORDER BY ev.revision ASC
+    `,[id]);
+}
+
+
 @Get('marketplace/listings/:id')
 async marketplaceListingDetails(
     @Headers('authorization') h:string,
