@@ -636,11 +636,11 @@ class Api {
 @Post('login') async login(@Body() b:any){const [u]=await q('SELECT * FROM "User" WHERE email=$1',[str(b.email,254).toLowerCase()]);if(!u)fail('Invalid credentials',401);const [salt,hash]=u.password.split(':');if(!timingSafeEqual(Buffer.from(hash,'hex'),scryptSync(str(b.password,128),salt,64)))fail('Invalid credentials',401);return {token:token(u.id)}}
 @Get('me') async me(@Headers('authorization') h:string){const u=await user(h);const [r]=await q('SELECT COALESCE(sum(points),0)::int AS points,count(*)::int AS events FROM reliability WHERE member=$1',[u.id]);return {...u,reliability:r}}
 @Post('parse') async parse(@Headers('authorization') h:string,@Body() b:any){await user(h);const description=str(b.description);try{const r=await fetch(process.env.AI_URL+'/parse',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({description}),signal:AbortSignal.timeout(12000)});if(r.ok){const x:any=await r.json();return {item:str(x.item,100),intent:x.intent==='BUY'?'BUY':'BORROW',hours:num(x.hours,1,720),budget:x.budget===null?null:num(x.budget),source:x.source}}}catch{}return {item:description.slice(0,100),intent:/buy|purchase|under ₹/i.test(description)?'BUY':'BORROW',hours:2,budget:null,source:'manual fallback'}}
-@Get('requests') async requests(@Headers('authorization') h:string){const u=await user(h);return q('SELECT r.id,r.community,r.owner,r.description,r.item,r.intent,r.budget,r.hours,r.status,r.created_at,u.name AS owner_name FROM requests r JOIN "User" u ON u.id=r.owner WHERE community=$1 ORDER BY created_at DESC LIMIT 100',[u.community])}
+@Get('requests') async requests(@Headers('authorization') h:string){const u=await user(h);return q('SELECT r.id,r.community,r.owner,r.description,r.item,r.intent,r.budget,r.hours,r.status,r.created_at,u.name AS owner_name FROM requests r JOIN "User" u ON u.id=r.owner WHERE community=$1 AND r.origin=\'COMMUNITY\' ORDER BY created_at DESC LIMIT 100',[u.community])}
 @Post('requests') async create(@Headers('authorization') h:string,@Body() b:any){const u=await user(h);if(!['BORROW','BUY'].includes(b.intent))fail('Invalid intent');const id=randomUUID();await q('INSERT INTO requests(id,community,owner,description,item,intent,budget,hours) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[id,u.community,u.id,str(b.description),str(b.item,100),b.intent,b.budget==null?null:num(b.budget),num(b.hours,1,720)]);await signal();return {id}}
-@Get('requests/:id/offers') async offers(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);return q('SELECT o.*,p.name AS provider_name FROM offers o JOIN requests r ON r.id=o.request_id JOIN "User" p ON p.id=o.provider WHERE r.id=$1 AND r.community=$2 AND (r.owner=$3 OR o.provider=$3)',[id,u.community,u.id])}
-@Post('requests/:id/offers') async offer(@Headers('authorization') h:string,@Param('id') id:string,@Body() b:any){const u=await user(h);await tx(async c=>{const [r]=await q('SELECT * FROM requests WHERE id=$1 AND community=$2 FOR UPDATE',[id,u.community],c);if(!r||r.owner===u.id||r.status!=='OPEN')fail('Request unavailable',409);const rows=await q('INSERT INTO offers(id,request_id,provider,note,price) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id',[randomUUID(),id,u.id,str(b.note),num(b.price)],c);if(!rows.length)fail('Already offered',409);await notify(c,r.owner,'New offer for '+r.item)});await signal();return {ok:true}}
-@Post('offers/:id/accept') async accept(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);const eid=randomUUID();await tx(async c=>{const [r]=await q('SELECT r.*,o.provider,o.price,o.status AS offer_status FROM requests r JOIN offers o ON o.request_id=r.id WHERE o.id=$1 AND r.owner=$2 AND r.community=$3 FOR UPDATE OF r',[id,u.id,u.community],c);if(!r||r.status!=='OPEN'||r.offer_status!=='OPEN')fail('Offer unavailable',409);
+@Get('requests/:id/offers') async offers(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);return q('SELECT o.*,p.name AS provider_name FROM offers o JOIN requests r ON r.id=o.request_id JOIN "User" p ON p.id=o.provider WHERE r.id=$1 AND r.community=$2 AND r.origin=\'COMMUNITY\' AND (r.owner=$3 OR o.provider=$3)',[id,u.community,u.id])}
+@Post('requests/:id/offers') async offer(@Headers('authorization') h:string,@Param('id') id:string,@Body() b:any){const u=await user(h);await tx(async c=>{const [r]=await q('SELECT * FROM requests WHERE id=$1 AND community=$2 AND origin=\'COMMUNITY\' FOR UPDATE',[id,u.community],c);if(!r||r.owner===u.id||r.status!=='OPEN')fail('Request unavailable',409);const rows=await q('INSERT INTO offers(id,request_id,provider,note,price) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id',[randomUUID(),id,u.id,str(b.note),num(b.price)],c);if(!rows.length)fail('Already offered',409);await notify(c,r.owner,'New offer for '+r.item)});await signal();return {ok:true}}
+@Post('offers/:id/accept') async accept(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);const eid=randomUUID();await tx(async c=>{const [r]=await q('SELECT r.*,o.provider,o.price,o.status AS offer_status FROM requests r JOIN offers o ON o.request_id=r.id WHERE o.id=$1 AND r.owner=$2 AND r.community=$3 AND r.origin=\'COMMUNITY\' FOR UPDATE OF r',[id,u.id,u.community],c);if(!r||r.status!=='OPEN'||r.offer_status!=='OPEN')fail('Offer unavailable',409);
 const reserved=await q(`
     SELECT id FROM availability_reservations
     WHERE request_id=$1
@@ -3346,6 +3346,313 @@ async withdrawMarketplaceNegotiation(
 }
 
 
+
+@Post('marketplace/negotiations/:id/accept')
+async acceptMarketplaceNegotiation(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    const u = await user(h);
+
+    if (!b || typeof b!=='object' || Array.isArray(b))
+        fail('Invalid purchase acceptance');
+
+    for (const key of Object.keys(b)) {
+        if (!['revision','note'].includes(key))
+            fail('Unsupported acceptance field: '+key);
+    }
+
+    if (!Number.isSafeInteger(b.revision) ||
+        b.revision<1 ||
+        b.revision>2147483647)
+        fail('Valid negotiation revision required');
+
+    let note:string|null = null;
+
+    if (b.note!==undefined && b.note!==null) {
+        if (typeof b.note!=='string' ||
+            b.note.trim().length>500 ||
+            b.note.includes('\u0000'))
+            fail('Invalid acceptance note');
+
+        note=b.note.trim() || null;
+    }
+
+    const result=await tx(async c=>{
+
+        const [reference]=await q(`
+            SELECT listing_id
+            FROM marketplace_negotiations
+            WHERE id=$1
+              AND community=$2
+              AND (
+                  buyer_id=$3 OR seller_id=$3
+              )
+        `,[id,u.community,u.id],c);
+
+        if (!reference)
+            fail('Negotiation not found',404);
+
+        const [l]=await q(`
+            SELECT id,community,owner,item,
+                   description,kind,status,price,
+                   negotiable,revision,
+                   (
+                       expires_at IS NULL
+                       OR expires_at>clock_timestamp()
+                   ) AS listing_valid
+            FROM listings
+            WHERE id=$1 AND community=$2
+            FOR UPDATE
+        `,[reference.listing_id,u.community],c);
+
+        if (!l)
+            fail('Listing not found',404);
+
+        const [n]=await q(`
+            SELECT *,
+                expires_at>clock_timestamp()
+                    AS negotiation_valid
+            FROM marketplace_negotiations
+            WHERE id=$1
+              AND listing_id=$2
+              AND community=$3
+              AND (
+                  buyer_id=$4 OR seller_id=$4
+              )
+            FOR UPDATE
+        `,[id,l.id,u.community,u.id],c);
+
+        if (!n)
+            fail('Negotiation not found',404);
+
+        if (!['PENDING','COUNTERED'].includes(n.status))
+            fail('Negotiation is no longer active',409);
+
+        if (n.revision!==b.revision)
+            fail('Negotiation changed. Refresh before accepting',409);
+
+        if (!n.negotiation_valid)
+            fail('Negotiation deadline exceeded',409);
+
+        if (n.last_proposed_by===u.id)
+            fail('Only the recipient can accept this offer',403);
+
+        if (l.kind!=='SALE' ||
+            l.status!=='OPEN' ||
+            !l.listing_valid)
+            fail('Listing is no longer available',409);
+
+        if (l.revision!==n.listing_revision)
+            fail('Listing changed. Create a new negotiation',409);
+
+        if (l.owner!==n.seller_id ||
+            n.buyer_id===n.seller_id)
+            fail('Invalid purchase participants',409);
+
+        if (!l.negotiable && n.current_price!==l.price)
+            fail('Fixed-price listing price changed',409);
+
+        const members=await q(`
+            SELECT id
+            FROM "User"
+            WHERE id IN ($1,$2)
+              AND "communityId"=$3
+        `,[n.buyer_id,n.seller_id,u.community],c);
+
+        if (members.length!==2)
+            fail('Purchase participants are no longer eligible',409);
+
+        const requestId=randomUUID();
+        const exchangeId=randomUUID();
+
+        await q(`
+            INSERT INTO requests(
+                id,community,owner,
+                description,item,intent,
+                budget,hours,status,origin
+            )
+            VALUES(
+                $1,$2,$3,$4,$5,'BUY',
+                $6,1,'MATCHED','MARKETPLACE'
+            )
+        `,[
+            requestId,
+            u.community,
+            n.buyer_id,
+            l.description,
+            l.item,
+            n.current_price
+        ],c);
+
+        await q(`
+            INSERT INTO exchanges(
+                id,request_id,borrower,
+                provider,intent,price,hours,
+                marketplace_listing_id
+            )
+            VALUES(
+                $1,$2,$3,$4,'BUY',$5,1,$6
+            )
+        `,[
+            exchangeId,
+            requestId,
+            n.buyer_id,
+            n.seller_id,
+            n.current_price,
+            l.id
+        ],c);
+
+        // The inventory trigger has reserved the listing.
+
+        const [accepted]=await q(`
+            UPDATE marketplace_negotiations
+            SET status='ACCEPTED',
+                agreed_price=current_price,
+                exchange_id=$2,
+                accepted_at=now(),
+                closed_at=now(),
+                updated_at=now(),
+                revision=revision+1
+            WHERE id=$1
+              AND expires_at>clock_timestamp()
+            RETURNING *
+        `,[id,exchangeId],c);
+
+        if (!accepted)
+            fail('Negotiation deadline exceeded',409);
+
+        await q(`
+            INSERT INTO marketplace_negotiation_events(
+                id,negotiation_id,actor_id,
+                action,previous_status,new_status,
+                price,note,revision
+            )
+            VALUES(
+                $1,$2,$3,'ACCEPTED',$4,
+                'ACCEPTED',$5,$6,$7
+            )
+        `,[
+            randomUUID(),
+            id,
+            u.id,
+            n.status,
+            n.current_price,
+            note,
+            accepted.revision
+        ],c);
+
+        await q(`
+            INSERT INTO exchange_events(
+                id,exchange_id,actor_id,
+                event_type,new_status,details
+            )
+            VALUES(
+                $1,$2,$3,
+                'EXCHANGE_ACCEPTED',
+                'ACCEPTED',$4::jsonb
+            )
+        `,[
+            randomUUID(),
+            exchangeId,
+            u.id,
+            JSON.stringify({
+                source:'MARKETPLACE',
+                negotiation_id:id,
+                listing_id:l.id,
+                agreed_price:n.current_price,
+                currency:'INR'
+            })
+        ],c);
+
+        const competitors=await q(`
+            SELECT id,buyer_id,status,current_price
+            FROM marketplace_negotiations
+            WHERE listing_id=$1
+              AND id<>$2
+              AND status IN ('PENDING','COUNTERED')
+            ORDER BY id
+            FOR UPDATE
+        `,[l.id,id],c);
+
+        for (const competitor of competitors) {
+
+            const [closed]=await q(`
+                UPDATE marketplace_negotiations
+                SET status='CANCELLED',
+                    closed_at=now(),
+                    updated_at=now(),
+                    revision=revision+1
+                WHERE id=$1
+                RETURNING revision
+            `,[competitor.id],c);
+
+            await q(`
+                INSERT INTO marketplace_negotiation_events(
+                    id,negotiation_id,actor_id,
+                    action,previous_status,new_status,
+                    price,note,revision
+                )
+                VALUES(
+                    $1,$2,NULL,'CANCELLED',$3,
+                    'CANCELLED',$4,$5,$6
+                )
+            `,[
+                randomUUID(),
+                competitor.id,
+                competitor.status,
+                competitor.current_price,
+                'Listing reserved by another purchase',
+                closed.revision
+            ],c);
+
+            await notify(
+                c,
+                competitor.buyer_id,
+                'Purchase negotiation closed: '
+                +l.item+' is no longer available'
+            );
+        }
+
+        await notify(
+            c,
+            n.buyer_id,
+            'Purchase confirmed for '+l.item+
+            ' at INR '+n.current_price
+        );
+
+        await notify(
+            c,
+            n.seller_id,
+            'Sale confirmed for '+l.item+
+            ' at INR '+n.current_price
+        );
+
+        const [inventory]=await q(`
+            SELECT id,status,revision
+            FROM listings
+            WHERE id=$1
+        `,[l.id],c);
+
+        if (!inventory || inventory.status!=='RESERVED')
+            fail('Purchase inventory reservation failed',409);
+
+        return {
+            ...accepted,
+            request_id:requestId,
+            listing_status:inventory.status,
+            current_listing_revision:inventory.revision,
+            competing_negotiations_closed:competitors.length
+        };
+    });
+
+    await signal();
+
+    return result;
+}
+
+
 @Get('marketplace/negotiations/:id/history')
 async marketplaceNegotiationHistory(
     @Headers('authorization') h:string,
@@ -4083,7 +4390,7 @@ async matches(
                 hours, status, embedding::text AS embedding,
                 embedding_model
          FROM requests
-         WHERE id=$1 AND owner=$2 AND community=$3`,
+         WHERE id=$1 AND owner=$2 AND community=$3 AND origin='COMMUNITY'`,
         [id, u.id, u.community]
     );
 
@@ -4263,6 +4570,7 @@ async matches(
         WHERE id=$1
           AND owner=$2
           AND community=$3
+          AND origin='COMMUNITY'
           AND status='OPEN'
           AND NOT EXISTS (
               SELECT 1 FROM availability_reservations a
@@ -4369,7 +4677,7 @@ async matches(
 
 @Get('notifications') async notifications(@Headers('authorization') h:string){const u=await user(h);return q('SELECT * FROM notifications WHERE recipient=$1 ORDER BY created_at DESC LIMIT 100',[u.id])}
 @Post('notifications/read') async read(@Headers('authorization') h:string){const u=await user(h);await q('UPDATE notifications SET read_at=now() WHERE recipient=$1 AND read_at IS NULL',[u.id]);return {ok:true}}
-@Get('demand') async demand(@Headers('authorization') h:string){const u=await user(h);return q("SELECT lower(item) AS item,count(*)::int AS demand FROM requests WHERE community=$1 AND created_at>now()-interval '30 days' GROUP BY lower(item) ORDER BY demand DESC LIMIT 20",[u.community])}
+@Get('demand') async demand(@Headers('authorization') h:string){const u=await user(h);return q("SELECT lower(item) AS item,count(*)::int AS demand FROM requests WHERE community=$1 AND origin='COMMUNITY' AND created_at>now()-interval '30 days' GROUP BY lower(item) ORDER BY demand DESC LIMIT 20",[u.community])}
 }
 @Module({controllers:[Api]}) class AppModule{}
 async function main(){const app=await NestFactory.create(AppModule);app.use(helmet());app.use(rateLimit({windowMs:60000,limit:180}));app.enableCors({origin:['http://localhost:3000','http://127.0.0.1:3000']});SwaggerModule.setup('docs',app,SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('CigHive').setVersion('0.1').addBearerAuth().build()));io=new Server(app.getHttpServer(),{cors:{origin:['http://localhost:3000','http://127.0.0.1:3000']}});io.use(async(s,next)=>{try{await user('Bearer '+s.handshake.auth.token);next()}catch{next(new Error('Unauthorized'))}});const sub=redis.duplicate();await sub.subscribe('cighive:refresh');sub.on('message',()=>io.emit('refresh'));await app.listen(4000,'0.0.0.0')}

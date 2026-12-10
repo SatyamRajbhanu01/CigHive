@@ -87,6 +87,7 @@ async function scanMatches(){
         FROM requests r
         JOIN listings l ON l.community=r.community
         WHERE r.status='OPEN'
+          AND r.origin='COMMUNITY'
           AND l.status='OPEN'
           AND r.owner<>l.owner
           AND (
@@ -212,7 +213,9 @@ async function scanMatches(){
 
             const {rows:[r]}=await c.query(`
                 SELECT * FROM requests
-                WHERE id=$1 FOR UPDATE
+                WHERE id=$1
+                  AND origin='COMMUNITY'
+                FOR UPDATE
             `,[pair.request_id]);
 
             const {rows:[l]}=await c.query(`
