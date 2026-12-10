@@ -1,24 +1,35 @@
-name: Compose smoke test
+name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   smoke:
+    name: Build and Test
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout
+        uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v5
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
+          package-manager-cache: false
 
-      - name: Generate disposable environment
-        shell: bash
+      - name: Configure test environment
         run: |
           DB_PASSWORD=$(openssl rand -hex 24)
           JWT_KEY=$(openssl rand -hex 48)
@@ -38,13 +49,10 @@ jobs:
 
           echo "COMMUNITY_JOIN_CODE=$JOIN_CODE" >> "$GITHUB_ENV"
 
-      - name: Validate Compose configuration
-        run: docker compose config --quiet
-
-      - name: Build and start services
+      - name: Build application
         run: docker compose up --build -d
 
-      - name: Wait for API
+      - name: Check application health
         run: |
           for i in $(seq 1 60); do
             if curl -fsS http://localhost:4000/health; then
@@ -54,13 +62,13 @@ jobs:
           done
           exit 1
 
-      - name: Run borrowing smoke test
+      - name: Run integration test
         run: node tests/smoke.cjs
 
-      - name: Collect service logs
-        if: always()
-        run: docker compose logs --tail=100
+      - name: Diagnostics
+        if: ${{ failure() && hashFiles('.env') != '' }}
+        run: docker compose logs --tail=50
 
-      - name: Stop services
-        if: always()
+      - name: Cleanup
+        if: ${{ always() && hashFiles('.env') != '' }}
         run: docker compose down
