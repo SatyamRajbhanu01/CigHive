@@ -3167,6 +3167,185 @@ async counterMarketplaceNegotiation(
 }
 
 
+
+private async closeMarketplaceNegotiation(
+    h:string,
+    id:string,
+    b:any,
+    target:'REJECTED'|'WITHDRAWN'
+) {
+    const u = await user(h);
+
+    if (!b || typeof b!=='object' || Array.isArray(b))
+        fail('Invalid negotiation decision');
+
+    for (const key of Object.keys(b)) {
+        if (!['revision','note'].includes(key))
+            fail('Unsupported decision field: '+key);
+    }
+
+    if (!Number.isSafeInteger(b.revision) ||
+        b.revision<1 ||
+        b.revision>2147483647)
+        fail('Valid negotiation revision required');
+
+    let note:string|null = null;
+
+    if (b.note!==undefined && b.note!==null) {
+        if (typeof b.note!=='string' ||
+            b.note.trim().length>500 ||
+            b.note.includes('\u0000'))
+            fail('Invalid decision note');
+
+        note = b.note.trim() || null;
+    }
+
+    const result = await tx(async c => {
+
+        const [reference] = await q(`
+            SELECT listing_id
+            FROM marketplace_negotiations
+            WHERE id=$1
+              AND community=$2
+              AND (
+                  buyer_id=$3
+                  OR seller_id=$3
+              )
+        `,[id,u.community,u.id],c);
+
+        if (!reference)
+            fail('Negotiation not found',404);
+
+        const [listing] = await q(`
+            SELECT id,item,owner,community
+            FROM listings
+            WHERE id=$1 AND community=$2
+            FOR UPDATE
+        `,[reference.listing_id,u.community],c);
+
+        if (!listing)
+            fail('Listing not found',404);
+
+        const [n] = await q(`
+            SELECT *,
+                expires_at<=clock_timestamp()
+                    AS deadline_passed
+            FROM marketplace_negotiations
+            WHERE id=$1
+              AND listing_id=$2
+              AND community=$3
+              AND (
+                  buyer_id=$4
+                  OR seller_id=$4
+              )
+            FOR UPDATE
+        `,[
+            id,listing.id,u.community,u.id
+        ],c);
+
+        if (!n)
+            fail('Negotiation not found',404);
+
+        if (!['PENDING','COUNTERED'].includes(n.status))
+            fail('Negotiation is no longer active',409);
+
+        if (n.revision!==b.revision)
+            fail('Negotiation changed. Refresh before responding',409);
+
+        if (n.deadline_passed)
+            fail('Negotiation deadline exceeded',409);
+
+        if (target==='REJECTED' &&
+            n.last_proposed_by===u.id)
+            fail('Only the recipient can reject this offer',403);
+
+        if (target==='WITHDRAWN' &&
+            n.last_proposed_by!==u.id)
+            fail('Only the proposer can withdraw this offer',403);
+
+        const recipient = u.id===n.buyer_id
+            ? n.seller_id
+            : n.buyer_id;
+
+        const [updated] = await q(`
+            UPDATE marketplace_negotiations
+            SET status=$2,
+                closed_at=now(),
+                updated_at=now(),
+                revision=revision+1
+            WHERE id=$1
+              AND expires_at>clock_timestamp()
+            RETURNING *
+        `,[id,target],c);
+
+        if (!updated)
+            fail('Negotiation deadline exceeded',409);
+
+        await q(`
+            INSERT INTO marketplace_negotiation_events(
+                id,negotiation_id,actor_id,
+                action,previous_status,new_status,
+                price,note,revision
+            )
+            VALUES(
+                $1,$2,$3,
+                $4,$5,$4,
+                $6,$7,$8
+            )
+        `,[
+            randomUUID(),
+            id,
+            u.id,
+            target,
+            n.status,
+            n.current_price,
+            note,
+            updated.revision
+        ],c);
+
+        await notify(
+            c,
+            recipient,
+            (
+                target==='REJECTED'
+                ? 'Purchase offer rejected for '
+                : 'Purchase offer withdrawn for '
+            )+listing.item
+        );
+
+        return updated;
+    });
+
+    await signal();
+
+    return result;
+}
+
+
+@Post('marketplace/negotiations/:id/reject')
+async rejectMarketplaceNegotiation(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    return this.closeMarketplaceNegotiation(
+        h,id,b,'REJECTED'
+    );
+}
+
+
+@Post('marketplace/negotiations/:id/withdraw')
+async withdrawMarketplaceNegotiation(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    return this.closeMarketplaceNegotiation(
+        h,id,b,'WITHDRAWN'
+    );
+}
+
+
 @Get('marketplace/negotiations/:id/history')
 async marketplaceNegotiationHistory(
     @Headers('authorization') h:string,
