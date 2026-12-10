@@ -3653,6 +3653,607 @@ async acceptMarketplaceNegotiation(
 }
 
 
+
+@Get('marketplace/purchases')
+async marketplacePurchases(
+    @Headers('authorization') h:string,
+    @Query() query:Record<string,unknown>
+) {
+    const u=await user(h);
+
+    const allowed=[
+        'direction','status','sort','page','limit'
+    ];
+
+    for(const [key,value] of Object.entries(query)){
+        if(!allowed.includes(key))
+            fail('Unsupported purchase filter: '+key);
+
+        if(typeof value!=='string')
+            fail('Invalid purchase filter: '+key);
+    }
+
+    const direction=String(query.direction??'ALL');
+    const status=String(query.status??'ALL');
+    const sort=String(query.sort??'NEWEST');
+
+    if(!['ALL','BUYING','SELLING'].includes(direction))
+        fail('Invalid purchase direction');
+
+    if(![
+        'ALL','ACCEPTED','HANDOVER_PENDING',
+        'COMPLETED','CANCELLED'
+    ].includes(status))
+        fail('Invalid purchase status');
+
+    const orders:Record<string,string>={
+        NEWEST:'created_at DESC,id ASC',
+        OLDEST:'created_at ASC,id ASC',
+        PRICE_ASC:'price ASC,id ASC',
+        PRICE_DESC:'price DESC,id ASC',
+        RECENTLY_UPDATED:'updated_at DESC,id ASC'
+    };
+
+    if(!Object.prototype.hasOwnProperty.call(orders,sort))
+        fail('Invalid purchase sort');
+
+    const integer=(
+        value:unknown,
+        fallback:number,
+        max:number
+    )=>{
+        if(value===undefined)
+            return fallback;
+
+        if(typeof value!=='string' ||
+            !/^[0-9]+$/.test(value))
+            fail('Invalid pagination value');
+
+        const parsed=Number(value);
+
+        if(!Number.isSafeInteger(parsed) ||
+            parsed<1 || parsed>max)
+            fail('Invalid pagination value');
+
+        return parsed;
+    };
+
+    const page=integer(query.page,1,100000);
+    const limit=integer(query.limit,20,100);
+
+    const params:any[]=[u.community,u.id];
+
+    const filters=[
+        'r.community=$1',
+        "r.origin='MARKETPLACE'",
+        'e.marketplace_listing_id IS NOT NULL',
+        '(e.borrower=$2 OR e.provider=$2)'
+    ];
+
+    if(direction==='BUYING')
+        filters.push('e.borrower=$2');
+
+    if(direction==='SELLING')
+        filters.push('e.provider=$2');
+
+    if(status!=='ALL'){
+        params.push(status);
+        filters.push('e.status=$'+params.length);
+    }
+
+    params.push(limit);
+    const limitParam='$'+params.length;
+
+    params.push((page-1)*limit);
+    const offsetParam='$'+params.length;
+
+    const order=orders[sort];
+
+    const [result]=await q(`
+        WITH filtered AS (
+            SELECT
+                e.id,
+                e.request_id,
+                e.marketplace_listing_id AS listing_id,
+                n.id AS negotiation_id,
+                e.borrower AS buyer_id,
+                e.provider AS seller_id,
+                buyer.name AS buyer_name,
+                seller.name AS seller_name,
+                r.item,
+                r.description,
+                e.price,
+                l.currency,
+                l.category,
+                l.item_condition,
+                e.status,
+                l.status AS listing_status,
+                n.status AS negotiation_status,
+                n.listing_price AS original_listing_price,
+                n.agreed_price,
+                e.created_at,
+                e.updated_at,
+                e.handover_at,
+                e.completed_at,
+                e.cancelled_at,
+                e.cancellation_reason,
+                CASE
+                    WHEN e.borrower=$2 THEN 'BUYING'
+                    ELSE 'SELLING'
+                END AS direction,
+                EXISTS(
+                    SELECT 1
+                    FROM exchange_disputes d
+                    WHERE d.exchange_id=e.id
+                      AND d.status IN (
+                          'OPEN','UNDER_REVIEW'
+                      )
+                ) AS has_active_dispute
+            FROM exchanges e
+            JOIN requests r ON r.id=e.request_id
+            JOIN listings l
+              ON l.id=e.marketplace_listing_id
+            JOIN marketplace_negotiations n
+              ON n.exchange_id=e.id
+            JOIN "User" buyer ON buyer.id=e.borrower
+            JOIN "User" seller ON seller.id=e.provider
+            WHERE ${filters.join(' AND ')}
+        ),
+        paginated AS (
+            SELECT *
+            FROM filtered
+            ORDER BY ${order}
+            LIMIT ${limitParam}
+            OFFSET ${offsetParam}
+        )
+        SELECT
+            (SELECT count(*)::int FROM filtered)
+                AS total,
+            COALESCE(
+                (
+                    SELECT jsonb_agg(
+                        to_jsonb(p)
+                        ORDER BY ${order}
+                    )
+                    FROM paginated p
+                ),
+                '[]'::jsonb
+            ) AS purchases
+    `,params);
+
+    const total=Number(result.total);
+
+    return {
+        purchases:result.purchases,
+        pagination:{
+            page,
+            limit,
+            total,
+            total_pages:Math.ceil(total/limit),
+            has_more:page*limit<total
+        },
+        filters:{direction,status,sort}
+    };
+}
+
+
+@Get('marketplace/purchases/summary')
+async marketplacePurchaseSummary(
+    @Headers('authorization') h:string
+) {
+    const u=await user(h);
+
+    const [summary]=await q(`
+        SELECT
+            count(*)::int AS total_transactions,
+
+            count(*) FILTER(
+                WHERE e.borrower=$2
+            )::int AS total_purchases,
+
+            count(*) FILTER(
+                WHERE e.provider=$2
+            )::int AS total_sales,
+
+            count(*) FILTER(
+                WHERE e.status IN (
+                    'ACCEPTED','HANDOVER_PENDING'
+                )
+            )::int AS active_transactions,
+
+            count(*) FILTER(
+                WHERE e.status='COMPLETED'
+            )::int AS completed_transactions,
+
+            count(*) FILTER(
+                WHERE e.status='CANCELLED'
+            )::int AS cancelled_transactions,
+
+            count(*) FILTER(
+                WHERE e.status='COMPLETED'
+                  AND e.borrower=$2
+            )::int AS completed_purchases,
+
+            count(*) FILTER(
+                WHERE e.status='COMPLETED'
+                  AND e.provider=$2
+            )::int AS completed_sales,
+
+            COALESCE(
+                sum(e.price) FILTER(
+                    WHERE e.status='COMPLETED'
+                      AND e.borrower=$2
+                ),0
+            )::text AS completed_purchase_value,
+
+            COALESCE(
+                sum(e.price) FILTER(
+                    WHERE e.status='COMPLETED'
+                      AND e.provider=$2
+                ),0
+            )::text AS completed_sale_value,
+
+            COALESCE(
+                sum(e.price) FILTER(
+                    WHERE e.status IN (
+                        'ACCEPTED','HANDOVER_PENDING'
+                    )
+                    AND e.borrower=$2
+                ),0
+            )::text AS pending_purchase_value,
+
+            COALESCE(
+                sum(e.price) FILTER(
+                    WHERE e.status IN (
+                        'ACCEPTED','HANDOVER_PENDING'
+                    )
+                    AND e.provider=$2
+                ),0
+            )::text AS pending_sale_value
+
+        FROM exchanges e
+        JOIN requests r ON r.id=e.request_id
+
+        WHERE r.community=$1
+          AND r.origin='MARKETPLACE'
+          AND e.marketplace_listing_id IS NOT NULL
+          AND (
+              e.borrower=$2 OR e.provider=$2
+          )
+    `,[u.community,u.id]);
+
+    return {
+        ...summary,
+        currency:'INR',
+        value_basis:'AGREED_TRANSACTION_PRICE'
+    };
+}
+
+
+
+@Get('marketplace/purchases/:id')
+async marketplacePurchaseDetails(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+) {
+    const u=await user(h);
+
+    const [purchase]=await q(`
+        SELECT
+            e.id,
+            e.request_id,
+            e.marketplace_listing_id AS listing_id,
+            n.id AS negotiation_id,
+
+            e.borrower AS buyer_id,
+            e.provider AS seller_id,
+            buyer.name AS buyer_name,
+            seller.name AS seller_name,
+
+            r.item,
+            r.description,
+
+            e.price,
+            l.currency,
+
+            n.listing_price AS original_listing_price,
+            n.agreed_price,
+            n.listing_revision AS agreed_listing_revision,
+            n.revision AS negotiation_revision,
+
+            n.status AS negotiation_status,
+            n.created_at AS negotiation_created_at,
+            n.accepted_at AS agreement_accepted_at,
+
+            e.status,
+            e.created_at,
+            e.updated_at,
+            e.handover_at,
+            e.completed_at,
+            e.cancelled_at,
+            e.cancellation_reason,
+
+            l.status AS current_listing_status,
+            l.price AS current_listing_price,
+            l.revision AS current_listing_revision,
+            l.category AS current_listing_category,
+            l.item_condition AS current_item_condition,
+
+            CASE
+                WHEN e.borrower=$3 THEN 'BUYING'
+                ELSE 'SELLING'
+            END AS direction,
+
+            EXISTS(
+                SELECT 1
+                FROM exchange_disputes d
+                WHERE d.exchange_id=e.id
+                  AND d.status IN (
+                      'OPEN','UNDER_REVIEW'
+                  )
+            ) AS has_active_dispute,
+
+            (
+                SELECT count(*)::int
+                FROM marketplace_negotiation_events ne
+                WHERE ne.negotiation_id=n.id
+            ) AS negotiation_event_count,
+
+            (
+                SELECT count(*)::int
+                FROM exchange_events ev
+                WHERE ev.exchange_id=e.id
+            ) AS exchange_event_count,
+
+            (
+                SELECT count(*)::int
+                FROM exchange_disputes d
+                WHERE d.exchange_id=e.id
+            ) AS dispute_count
+
+        FROM exchanges e
+
+        JOIN requests r
+          ON r.id=e.request_id
+
+        JOIN listings l
+          ON l.id=e.marketplace_listing_id
+
+        JOIN marketplace_negotiations n
+          ON n.exchange_id=e.id
+
+        JOIN "User" buyer
+          ON buyer.id=e.borrower
+
+        JOIN "User" seller
+          ON seller.id=e.provider
+
+        WHERE e.id=$1
+          AND r.community=$2
+          AND r.origin='MARKETPLACE'
+          AND e.intent='BUY'
+          AND (
+              e.borrower=$3 OR e.provider=$3
+          )
+    `,[id,u.community,u.id]);
+
+    if(!purchase)
+        fail('Purchase not found',404);
+
+    return {
+        ...purchase,
+        value_basis:'AGREED_TRANSACTION_PRICE',
+        payment_verified:false,
+        can_cancel:purchase.status==='ACCEPTED',
+        can_prepare_handover:
+            purchase.status==='ACCEPTED'
+            && purchase.seller_id===u.id,
+        can_confirm_receipt:
+            purchase.status==='HANDOVER_PENDING'
+            && purchase.buyer_id===u.id
+            && !purchase.has_active_dispute
+    };
+}
+
+
+@Get('marketplace/purchases/:id/timeline')
+async marketplacePurchaseTimeline(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Query() query:Record<string,unknown>
+) {
+    const u=await user(h);
+
+    for(const [key,value] of Object.entries(query)){
+        if(!['page','limit','source'].includes(key))
+            fail('Unsupported timeline filter: '+key);
+
+        if(typeof value!=='string')
+            fail('Invalid timeline filter: '+key);
+    }
+
+    const integer=(
+        value:unknown,
+        fallback:number,
+        max:number
+    )=>{
+        if(value===undefined)
+            return fallback;
+
+        if(typeof value!=='string'
+            || !/^[0-9]+$/.test(value))
+            fail('Invalid pagination value');
+
+        const parsed=Number(value);
+
+        if(!Number.isSafeInteger(parsed)
+            || parsed<1 || parsed>max)
+            fail('Invalid pagination value');
+
+        return parsed;
+    };
+
+    const page=integer(query.page,1,100000);
+    const limit=integer(query.limit,50,100);
+    const source=String(query.source??'ALL');
+
+    if(!['ALL','NEGOTIATION','EXCHANGE'].includes(source))
+        fail('Invalid timeline source');
+
+    const [purchase]=await q(`
+        SELECT
+            e.id,
+            e.status,
+            e.price,
+            e.marketplace_listing_id AS listing_id,
+            n.id AS negotiation_id,
+            n.status AS negotiation_status,
+            r.item,
+            e.borrower AS buyer_id,
+            e.provider AS seller_id,
+            l.currency
+        FROM exchanges e
+        JOIN requests r ON r.id=e.request_id
+        JOIN listings l ON l.id=e.marketplace_listing_id
+        JOIN marketplace_negotiations n
+          ON n.exchange_id=e.id
+        WHERE e.id=$1
+          AND r.community=$2
+          AND r.origin='MARKETPLACE'
+          AND e.intent='BUY'
+          AND (
+              e.borrower=$3 OR e.provider=$3
+          )
+    `,[id,u.community,u.id]);
+
+    if(!purchase)
+        fail('Purchase not found',404);
+
+    const [result]=await q(`
+        WITH events AS (
+
+            SELECT
+                ne.id,
+                'NEGOTIATION'::text AS source,
+                ne.action AS event_type,
+                ne.actor_id,
+                COALESCE(a.name,'System') AS actor_name,
+                ne.previous_status,
+                ne.new_status,
+                ne.price,
+                ne.note,
+                ne.revision,
+                ne.created_at,
+
+                jsonb_build_object(
+                    'negotiation_id',ne.negotiation_id
+                ) AS details,
+
+                0 AS source_priority,
+
+                ne.revision AS event_order
+
+            FROM marketplace_negotiation_events ne
+
+            LEFT JOIN "User" a
+              ON a.id=ne.actor_id
+
+            WHERE ne.negotiation_id=$1
+
+            UNION ALL
+
+            SELECT
+                ev.id,
+                'EXCHANGE'::text AS source,
+                ev.event_type,
+                ev.actor_id,
+                COALESCE(a.name,'System') AS actor_name,
+                ev.previous_status,
+                ev.new_status,
+                NULL::integer AS price,
+                NULL::text AS note,
+                NULL::integer AS revision,
+                ev.created_at,
+                ev.details,
+                1 AS source_priority,
+                CASE
+                    WHEN ev.event_type='EXCHANGE_ACCEPTED'
+                    THEN 0
+                    ELSE 1
+                END AS event_order
+
+            FROM exchange_events ev
+
+            LEFT JOIN "User" a
+              ON a.id=ev.actor_id
+
+            WHERE ev.exchange_id=$2
+
+        ),
+
+        filtered AS (
+            SELECT *
+            FROM events
+            WHERE $3='ALL' OR source=$3
+        ),
+
+        paginated AS (
+            SELECT *
+            FROM filtered
+            ORDER BY
+                created_at ASC,
+                source_priority ASC,
+                event_order ASC,
+                id ASC
+            LIMIT $4 OFFSET $5
+        )
+
+        SELECT
+            (SELECT count(*)::int FROM filtered)
+                AS total,
+
+            COALESCE(
+                (
+                    SELECT jsonb_agg(
+                        to_jsonb(p)
+                        -'source_priority'
+                        -'event_order'
+                        ORDER BY
+                            created_at ASC,
+                            source_priority ASC,
+                            event_order ASC,
+                            id ASC
+                    )
+                    FROM paginated p
+                ),
+                '[]'::jsonb
+            ) AS events
+
+    `,[
+        purchase.negotiation_id,
+        purchase.id,
+        source,
+        limit,
+        (page-1)*limit
+    ]);
+
+    const total=Number(result.total);
+
+    return {
+        purchase,
+        events:result.events,
+        filters:{source},
+        pagination:{
+            page,
+            limit,
+            total,
+            total_pages:Math.ceil(total/limit),
+            has_more:page*limit<total
+        }
+    };
+}
+
+
 @Get('marketplace/negotiations/:id/history')
 async marketplaceNegotiationHistory(
     @Headers('authorization') h:string,
