@@ -40,6 +40,47 @@ queue.on('error',(error)=>{
 });
 
 
+
+const REFRESH_CHANNEL='cighive:refresh:v2';
+
+async function publishRefresh(scope,target){
+
+    if(
+        !['MEMBER','COMMUNITY','ADMIN'].includes(scope) ||
+        typeof target!=='string' ||
+        !/^[a-zA-Z0-9_-]{1,200}$/.test(target)
+    )return;
+
+    try{
+        await connection.publish(
+            REFRESH_CHANNEL,
+            JSON.stringify({
+                version:1,
+                scope,
+                target
+            })
+        );
+    }catch(error){
+        safeError('Scoped refresh publication',error);
+    }
+}
+
+async function refreshMembers(members){
+    await Promise.all(
+        [...new Set(members)].map(
+            member=>publishRefresh('MEMBER',member)
+        )
+    );
+}
+
+async function refreshCommunities(communities){
+    await Promise.all(
+        [...new Set(communities)].map(
+            community=>publishRefresh('COMMUNITY',community)
+        )
+    );
+}
+
 const AI_URL=process.env.AI_URL||'http://ai:8000';
 const EMBEDDING_MODEL='nomic-embed-text';
 
@@ -341,7 +382,10 @@ async function scanMatches(){
 
             await c.query('COMMIT');
 
-            if(inserted.rows.length)sent++;
+            if(inserted.rows.length){
+                sent++;
+                await refreshMembers([r.owner]);
+            }
 
         }catch(e){
             await c.query('ROLLBACK');
@@ -351,9 +395,7 @@ async function scanMatches(){
         }
     }
 
-    if(sent){
-        await connection.publish('cighive:refresh','1');
-    }
+
 
     console.log(
         'Match scan: '+pairs.length+
@@ -365,6 +407,8 @@ async function scanMatches(){
 async function recoverMissedHandovers(){
     const c=await db.connect();
     let recovered=0;
+    const affectedMembers=new Set();
+    const affectedCommunities=new Set();
 
     try{
         await c.query('BEGIN');
@@ -433,6 +477,21 @@ async function recoverMissedHandovers(){
                 ]);
             }
 
+            affectedMembers.add(e.borrower);
+            affectedMembers.add(e.provider);
+
+            const {rows:requestRows}=await c.query(`
+                SELECT community
+                FROM requests
+                WHERE id=$1
+            `,[e.request_id]);
+
+            if(requestRows.length){
+                affectedCommunities.add(
+                    requestRows[0].community
+                );
+            }
+
             recovered++;
         }
 
@@ -450,9 +509,8 @@ async function recoverMissedHandovers(){
             'Missed handovers recovered: '+recovered
         );
 
-        await connection.publish(
-            'cighive:refresh','1'
-        );
+        await refreshMembers(affectedMembers);
+        await refreshCommunities(affectedCommunities);
     }
 }
 
@@ -463,6 +521,7 @@ async function processOverdueExchanges(){
     let changed=0;
     let reminders=0;
     let expired=0;
+    const affectedMembers=new Set();
 
     try{
         await c.query('BEGIN');
@@ -517,6 +576,7 @@ async function processOverdueExchanges(){
                 WHERE id=$1
             `,[e.id]);
 
+            affectedMembers.add(recipient);
             reminders++;
         }
 
@@ -564,7 +624,11 @@ async function processOverdueExchanges(){
                 RETURNING id
             `,[e.id,next,minutes,level]);
 
-            if(updated.rows.length)changed++;
+            if(updated.rows.length){
+                changed++;
+                affectedMembers.add(e.borrower);
+                affectedMembers.add(e.provider);
+            }
 
             if(next!==e.status){
                 await c.query(`
@@ -708,6 +772,8 @@ async function processOverdueExchanges(){
                     ]);
                 }
 
+                affectedMembers.add(e.borrower);
+                affectedMembers.add(e.provider);
                 expired++;
             }
         }
@@ -729,9 +795,7 @@ async function processOverdueExchanges(){
             ' expired extensions'
         );
 
-        await connection.publish(
-            'cighive:refresh','1'
-        );
+        await refreshMembers(affectedMembers);
     }
 }
 
@@ -957,7 +1021,10 @@ async function processMarketplaceNegotiations(){
                         : n.seller_community;
 
                 const message=
-                    currentCommunity!==n.community
+                    (
+                        currentCommunity!==n.community ||
+                        listing.community!==n.community
+                    )
                         ? 'A marketplace negotiation was closed because community membership changed.'
                         : 'Purchase offer '+
                           target.toLowerCase()+
@@ -977,6 +1044,10 @@ async function processMarketplaceNegotiations(){
             }
 
             await c.query('COMMIT');
+
+            await refreshMembers([
+                n.buyer_id,n.seller_id
+            ]);
 
             if(target==='EXPIRED')expired++;
             else cancelled++;
@@ -1000,12 +1071,7 @@ async function processMarketplaceNegotiations(){
         skipped+' skipped'
     );
 
-    if(expired || cancelled){
 
-        await connection.publish(
-            'cighive:refresh','1'
-        );
-    }
 }
 
 const worker=new Worker('maintenance',async(job)=>{
@@ -1053,7 +1119,7 @@ const {rows:expiredListings}=await c.query(`
     WHERE status='OPEN'
       AND kind='AVAILABLE'
       AND expires_at<=now()
-    RETURNING owner,item
+    RETURNING owner,item,community
 `);
 
 for(const l of expiredListings){
@@ -1066,7 +1132,35 @@ for(const l of expiredListings){
         ]
     );
 }
-await c.query('COMMIT');if(expiredListings.length || expiredReservations.length)await connection.publish('cighive:refresh','1')}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}},{connection});worker.on('failed',(job,error)=>{
+const affectedMembers=new Set();
+const affectedCommunities=new Set();
+
+for(const a of expiredReservations){
+
+    affectedMembers.add(a.requester);
+
+    const {rows}=await c.query(`
+        SELECT owner,community
+        FROM listings
+        WHERE id=$1
+    `,[a.listing_id]);
+
+    if(rows.length){
+        affectedMembers.add(rows[0].owner);
+        affectedCommunities.add(rows[0].community);
+    }
+}
+
+for(const l of expiredListings){
+    affectedMembers.add(l.owner);
+    affectedCommunities.add(l.community);
+}
+
+await c.query('COMMIT');
+
+await refreshMembers(affectedMembers);
+await refreshCommunities(affectedCommunities);
+}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}},{connection});worker.on('failed',(job,error)=>{
     safeError('Maintenance job failed',error);
 });
 

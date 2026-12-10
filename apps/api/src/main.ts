@@ -14,7 +14,97 @@ const fail=(message:string,status=400):never=>{throw new HttpException(message,s
 const str=(x:unknown,max=500):string=>typeof x==='string'&&x.trim()&&x.length<=max?x.trim():fail('Invalid text');
 const num=(x:unknown,min=0,max=10000000):number=>typeof x==='number'&&Number.isInteger(x)&&x>=min&&x<=max?x:fail('Invalid number');
 const q=async(sql:string,args:any[]=[],c:Pool|PoolClient=db)=>(await c.query(sql,args)).rows;
-async function tx<T>(f:(c:PoolClient)=>Promise<T>){const c=await db.connect();try{await c.query('BEGIN');const v=await f(c);await c.query('COMMIT');return v}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}}
+type RefreshScope = 'MEMBER' | 'COMMUNITY' | 'ADMIN';
+
+type RefreshEvent = {
+    version: 1;
+    scope: RefreshScope;
+    target: string;
+};
+
+const REFRESH_CHANNEL = 'cighive:refresh:v2';
+
+const transactionRecipients =
+    new WeakMap<PoolClient, Set<string>>();
+
+function validRefreshTarget(value: unknown): value is string {
+    return typeof value === 'string'
+        && value.length > 0
+        && value.length <= 200
+        && /^[a-zA-Z0-9_-]+$/.test(value);
+}
+
+async function publishRefresh(
+    scope: RefreshScope,
+    target: string
+){
+    if(!validRefreshTarget(target))return;
+
+    const event: RefreshEvent = {
+        version: 1,
+        scope,
+        target
+    };
+
+    try{
+        await redis.publish(
+            REFRESH_CHANNEL,
+            JSON.stringify(event)
+        );
+    }catch{
+        console.warn('Scoped refresh publication failed');
+    }
+}
+
+async function refreshMembers(
+    ...members: string[]
+){
+    await Promise.all(
+        [...new Set(members)].map(
+            member=>publishRefresh('MEMBER',member)
+        )
+    );
+}
+
+async function refreshCommunity(community:string){
+    await publishRefresh('COMMUNITY',community);
+}
+
+async function refreshAdmins(community:string){
+    await publishRefresh('ADMIN',community);
+}
+
+async function tx<T>(
+    f:(c:PoolClient)=>Promise<T>
+){
+    const c=await db.connect();
+    const recipients=new Set<string>();
+
+    transactionRecipients.set(c,recipients);
+
+    let result:T;
+
+    try{
+        await c.query('BEGIN');
+
+        result=await f(c);
+
+        await c.query('COMMIT');
+
+    }catch(error){
+        await c.query('ROLLBACK');
+        throw error;
+
+    }finally{
+        transactionRecipients.delete(c);
+        c.release();
+    }
+
+    // Publish only after a successful commit.
+    await refreshMembers(...recipients);
+
+    return result;
+}
 async function user(h:string){try{const p=jwt.verify(h?.replace(/^Bearer /,''),secret,{algorithms:['HS256']}) as jwt.JwtPayload;const [u]=await q('SELECT id,name,"communityId" AS community,role FROM "User" WHERE id=$1',[p.sub]);if(u)return u}catch{}return fail('Unauthorized',401)}
 
 async function disputeAdmin(h:string){
@@ -26,8 +116,27 @@ async function disputeAdmin(h:string){
     return u;
 }
 
-async function notify(c:Pool|PoolClient,id:string,message:string){await q('INSERT INTO notifications(id,recipient,message) VALUES($1,$2,$3)',[randomUUID(),id,message],c)}
-async function signal(){try{await redis.publish('cighive:refresh','1')}catch{}}
+async function notify(
+    c:Pool|PoolClient,
+    id:string,
+    message:string
+){
+    await q(
+        'INSERT INTO notifications(id,recipient,message) VALUES($1,$2,$3)',
+        [randomUUID(),id,message],
+        c
+    );
+
+    const recipients=
+        transactionRecipients.get(c as PoolClient);
+
+    if(recipients){
+        recipients.add(id);
+    }else if(c===db){
+        await refreshMembers(id);
+    }
+}
+
 function token(id:string){return jwt.sign({},secret,{subject:id,expiresIn:'2h',algorithm:'HS256'})}
 
 
@@ -158,7 +267,7 @@ async function changeDisputeStatus(
         await notify(c,e.provider,message);
     });
 
-    await signal();
+    await refreshAdmins(u.community);
 
     return {
         ok:true,
@@ -637,9 +746,9 @@ class Api {
 @Get('me') async me(@Headers('authorization') h:string){const u=await user(h);const [r]=await q('SELECT COALESCE(sum(points),0)::int AS points,count(*)::int AS events FROM reliability WHERE member=$1',[u.id]);return {...u,reliability:r}}
 @Post('parse') async parse(@Headers('authorization') h:string,@Body() b:any){await user(h);const description=str(b.description);try{const r=await fetch(process.env.AI_URL+'/parse',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({description}),signal:AbortSignal.timeout(12000)});if(r.ok){const x:any=await r.json();return {item:str(x.item,100),intent:x.intent==='BUY'?'BUY':'BORROW',hours:num(x.hours,1,720),budget:x.budget===null?null:num(x.budget),source:x.source}}}catch{}return {item:description.slice(0,100),intent:/buy|purchase|under ₹/i.test(description)?'BUY':'BORROW',hours:2,budget:null,source:'manual fallback'}}
 @Get('requests') async requests(@Headers('authorization') h:string){const u=await user(h);return q('SELECT r.id,r.community,r.owner,r.description,r.item,r.intent,r.budget,r.hours,r.status,r.created_at,u.name AS owner_name FROM requests r JOIN "User" u ON u.id=r.owner WHERE community=$1 AND r.origin=\'COMMUNITY\' ORDER BY created_at DESC LIMIT 100',[u.community])}
-@Post('requests') async create(@Headers('authorization') h:string,@Body() b:any){const u=await user(h);if(!['BORROW','BUY'].includes(b.intent))fail('Invalid intent');const id=randomUUID();await q('INSERT INTO requests(id,community,owner,description,item,intent,budget,hours) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[id,u.community,u.id,str(b.description),str(b.item,100),b.intent,b.budget==null?null:num(b.budget),num(b.hours,1,720)]);await signal();return {id}}
+@Post('requests') async create(@Headers('authorization') h:string,@Body() b:any){const u=await user(h);if(!['BORROW','BUY'].includes(b.intent))fail('Invalid intent');const id=randomUUID();await q('INSERT INTO requests(id,community,owner,description,item,intent,budget,hours) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[id,u.community,u.id,str(b.description),str(b.item,100),b.intent,b.budget==null?null:num(b.budget),num(b.hours,1,720)]);await refreshCommunity(u.community);return {id}}
 @Get('requests/:id/offers') async offers(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);return q('SELECT o.*,p.name AS provider_name FROM offers o JOIN requests r ON r.id=o.request_id JOIN "User" p ON p.id=o.provider WHERE r.id=$1 AND r.community=$2 AND r.origin=\'COMMUNITY\' AND (r.owner=$3 OR o.provider=$3)',[id,u.community,u.id])}
-@Post('requests/:id/offers') async offer(@Headers('authorization') h:string,@Param('id') id:string,@Body() b:any){const u=await user(h);await tx(async c=>{const [r]=await q('SELECT * FROM requests WHERE id=$1 AND community=$2 AND origin=\'COMMUNITY\' FOR UPDATE',[id,u.community],c);if(!r||r.owner===u.id||r.status!=='OPEN')fail('Request unavailable',409);const rows=await q('INSERT INTO offers(id,request_id,provider,note,price) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id',[randomUUID(),id,u.id,str(b.note),num(b.price)],c);if(!rows.length)fail('Already offered',409);await notify(c,r.owner,'New offer for '+r.item)});await signal();return {ok:true}}
+@Post('requests/:id/offers') async offer(@Headers('authorization') h:string,@Param('id') id:string,@Body() b:any){const u=await user(h);await tx(async c=>{const [r]=await q('SELECT * FROM requests WHERE id=$1 AND community=$2 AND origin=\'COMMUNITY\' FOR UPDATE',[id,u.community],c);if(!r||r.owner===u.id||r.status!=='OPEN')fail('Request unavailable',409);const rows=await q('INSERT INTO offers(id,request_id,provider,note,price) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id',[randomUUID(),id,u.id,str(b.note),num(b.price)],c);if(!rows.length)fail('Already offered',409);await notify(c,r.owner,'New offer for '+r.item)});await refreshMembers(u.id);return {ok:true}}
 @Post('offers/:id/accept') async accept(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);const eid=randomUUID();await tx(async c=>{const [r]=await q('SELECT r.*,o.provider,o.price,o.status AS offer_status FROM requests r JOIN offers o ON o.request_id=r.id WHERE o.id=$1 AND r.owner=$2 AND r.community=$3 AND r.origin=\'COMMUNITY\' FOR UPDATE OF r',[id,u.id,u.community],c);if(!r||r.status!=='OPEN'||r.offer_status!=='OPEN')fail('Offer unavailable',409);
 const reserved=await q(`
     SELECT id FROM availability_reservations
@@ -668,7 +777,7 @@ await q(`
     })
 ],c);
 
-await q("UPDATE requests SET status='MATCHED' WHERE id=$1",[r.id],c);await q("UPDATE offers SET status=CASE WHEN id=$1 THEN 'ACCEPTED' ELSE 'REJECTED' END WHERE request_id=$2",[id,r.id],c);await notify(c,r.provider,'Your offer was accepted')});await signal();return {id:eid}}
+await q("UPDATE requests SET status='MATCHED' WHERE id=$1",[r.id],c);await q("UPDATE offers SET status=CASE WHEN id=$1 THEN 'ACCEPTED' ELSE 'REJECTED' END WHERE request_id=$2",[id,r.id],c);await notify(c,r.provider,'Your offer was accepted')});await refreshCommunity(u.community);return {id:eid}}
 @Get('exchanges') async exchanges(@Headers('authorization') h:string){const u=await user(h);return q('SELECT e.*,r.item FROM exchanges e JOIN requests r ON r.id=e.request_id WHERE (borrower=$1 OR provider=$1) AND r.community=$2 ORDER BY e.created_at DESC',[u.id,u.community])}
 @Post('exchanges/:id/advance') async advance(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);await tx(async c=>{const [e]=await q('SELECT e.* FROM exchanges e JOIN requests r ON r.id=e.request_id WHERE e.id=$1 AND r.community=$2 AND (borrower=$3 OR provider=$3) FOR UPDATE OF e',[id,u.community,u.id],c);if(!e)fail('Not found',404);let next='';if(e.status==='ACCEPTED'&&u.id===e.provider)next='HANDOVER_PENDING';if(e.status==='HANDOVER_PENDING'&&u.id===e.borrower)next=e.intent==='BUY'?'COMPLETED':'BORROWED';if(['BORROWED','DUE_SOON','OVERDUE'].includes(e.status)&&u.id===e.borrower)next='RETURNED';if(e.status==='RETURNED'&&u.id===e.provider)next='COMPLETED';if(!next)fail('Invalid transition or actor',409);
 
@@ -850,7 +959,7 @@ if(['RETURNED','COMPLETED'].includes(next)){
         ],c);
     }
 }
-if(next==='COMPLETED'){await q("UPDATE requests SET status='COMPLETED' WHERE id=$1",[e.request_id],c);if(e.intent==='BORROW'){const late=new Date(e.returned_at)>new Date(e.due_at);await q('INSERT INTO reliability VALUES($1,$2,$3,$4,$5)',[randomUUID(),id,e.borrower,late?-2:5,late?'Late return':'On-time return'],c)}}await notify(c,u.id===e.borrower?e.provider:e.borrower,'Exchange updated: '+next)});await signal();return {ok:true}}
+if(next==='COMPLETED'){await q("UPDATE requests SET status='COMPLETED' WHERE id=$1",[e.request_id],c);if(e.intent==='BORROW'){const late=new Date(e.returned_at)>new Date(e.due_at);await q('INSERT INTO reliability VALUES($1,$2,$3,$4,$5)',[randomUUID(),id,e.borrower,late?-2:5,late?'Late return':'On-time return'],c)}}await notify(c,u.id===e.borrower?e.provider:e.borrower,'Exchange updated: '+next)});await refreshCommunity(u.community);return {ok:true}}
 
 
 
@@ -934,7 +1043,7 @@ async cancelExchange(
         );
     });
 
-    await signal();
+    await refreshCommunity(u.community);
 
     return {
         ok:true,
@@ -1094,7 +1203,7 @@ async raiseDispute(
         );
     });
 
-    await signal();
+    await refreshAdmins(u.community);
 
     return {
         id:disputeId,
@@ -1452,7 +1561,7 @@ async recoverDisputedExchange(
         await notify(c,e.provider,message);
     });
 
-    await signal();
+    await refreshCommunity(u.community);await refreshAdmins(u.community);
 
     return {
         ok:true,
@@ -1675,7 +1784,7 @@ async requestExtension(
         );
     });
 
-    await signal();
+    await refreshMembers(u.id);
 
     return {
         id:extensionId,
@@ -1833,7 +1942,7 @@ async decideExtension(
         );
     });
 
-    await signal();
+    await refreshMembers(u.id);
 
     return {
         ok:true,
@@ -1893,7 +2002,7 @@ async cancelExtension(
         );
     });
 
-    await signal();
+    await refreshMembers(u.id);
     return {ok:true};
 }
 
@@ -2103,7 +2212,7 @@ async listing(
         category,condition,negotiable,currency
     ]);
 
-    await signal();
+    await refreshCommunity(u.community);
 
     return created;
 }
@@ -2748,7 +2857,7 @@ async createMarketplaceNegotiation(
         return created;
     });
 
-    await signal();
+    await refreshMembers(u.id);
 
     return result;
 }
@@ -3161,7 +3270,7 @@ async counterMarketplaceNegotiation(
         return updated;
     });
 
-    await signal();
+    await refreshMembers(u.id);
 
     return result;
 }
@@ -3316,7 +3425,7 @@ private async closeMarketplaceNegotiation(
         return updated;
     });
 
-    await signal();
+    await refreshMembers(u.id);
 
     return result;
 }
@@ -3647,7 +3756,7 @@ async acceptMarketplaceNegotiation(
         };
     });
 
-    await signal();
+    await refreshCommunity(u.community);
 
     return result;
 }
@@ -4499,7 +4608,7 @@ async editMarketplaceListing(
         return updated;
     });
 
-    await signal();
+    await refreshCommunity(u.community);
 
     return result;
 }
@@ -4574,7 +4683,7 @@ private async closeMarketplaceListing(
         return updated;
     });
 
-    await signal();
+    await refreshCommunity(u.community);
 
     return result;
 }
@@ -4688,7 +4797,7 @@ async extendAvailability(
     if (!listing)
         fail('Availability cannot be extended',409);
 
-    await signal();
+    await refreshCommunity(u.community);
     return listing;
 }
 
@@ -4737,7 +4846,7 @@ async cancelAvailability(
         `,[id],c);
     });
 
-    await signal();
+    await refreshCommunity(u.community);
     return {ok:true};
 }
 
@@ -4809,7 +4918,7 @@ async reserveAvailability(
         );
     });
 
-    await signal();
+    await refreshCommunity(u.community);
     return {id:reservationId,status:'PENDING'};
 }
 
@@ -4936,7 +5045,7 @@ async confirmReservation(
         );
     });
 
-    await signal();
+    await refreshCommunity(u.community);
     return {id:exchangeId,status:'CONFIRMED'};
 }
 
@@ -4975,7 +5084,7 @@ async cancelReservation(
         );
     });
 
-    await signal();
+    await refreshCommunity(u.community);
     return {ok:true};
 }
 
@@ -5281,5 +5390,146 @@ async matches(
 @Get('demand') async demand(@Headers('authorization') h:string){const u=await user(h);return q("SELECT lower(item) AS item,count(*)::int AS demand FROM requests WHERE community=$1 AND origin='COMMUNITY' AND created_at>now()-interval '30 days' GROUP BY lower(item) ORDER BY demand DESC LIMIT 20",[u.community])}
 }
 @Module({controllers:[Api]}) class AppModule{}
-async function main(){const app=await NestFactory.create(AppModule);app.use(helmet());app.use(rateLimit({windowMs:60000,limit:180}));app.enableCors({origin:['http://localhost:3000','http://127.0.0.1:3000']});SwaggerModule.setup('docs',app,SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('CigHive').setVersion('0.1').addBearerAuth().build()));io=new Server(app.getHttpServer(),{cors:{origin:['http://localhost:3000','http://127.0.0.1:3000']}});io.use(async(s,next)=>{try{await user('Bearer '+s.handshake.auth.token);next()}catch{next(new Error('Unauthorized'))}});const sub=redis.duplicate();await sub.subscribe('cighive:refresh');sub.on('message',()=>io.emit('refresh'));await app.listen(4000,'0.0.0.0')}
+async function main(){const app=await NestFactory.create(AppModule);app.use(helmet());app.use(rateLimit({windowMs:60000,limit:180}));app.enableCors({origin:['http://localhost:3000','http://127.0.0.1:3000']});SwaggerModule.setup('docs',app,SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('CigHive').setVersion('0.1').addBearerAuth().build()));io=new Server(app.getHttpServer(),{cors:{origin:['http://localhost:3000','http://127.0.0.1:3000']}});io.use(async(socket,next)=>{
+    try{
+        const authToken=socket.handshake.auth?.token;
+
+        if(typeof authToken!=='string')
+            throw Error('Unauthorized');
+
+        const claims=jwt.verify(
+            authToken,
+            secret,
+            {algorithms:['HS256']}
+        ) as jwt.JwtPayload;
+
+        if(!claims.exp || !claims.sub)
+            throw Error('Unauthorized');
+
+        const member=await user('Bearer '+authToken);
+
+        socket.data.memberId=member.id;
+        socket.data.community=member.community;
+        socket.data.role=member.role;
+        socket.data.expiresAt=claims.exp*1000;
+
+        next();
+
+    }catch{
+        next(new Error('Unauthorized'));
+    }
+});
+
+io.on('connection',socket=>{
+
+    socket.join('member:'+socket.data.memberId);
+    socket.join('community:'+socket.data.community);
+
+    if(socket.data.role==='ADMIN'){
+        socket.join('admin:'+socket.data.community);
+    }
+
+    const remaining=Math.max(
+        0,
+        socket.data.expiresAt-Date.now()
+    );
+
+    const expiryTimer=setTimeout(
+        ()=>socket.disconnect(true),
+        remaining
+    );
+
+    socket.once('disconnect',()=>{
+        clearTimeout(expiryTimer);
+    });
+});
+
+async function deliverScopedRefresh(raw:string){
+
+    if(raw.length>1024)return;
+
+    let event:RefreshEvent;
+
+    try{
+        event=JSON.parse(raw);
+    }catch{
+        return;
+    }
+
+    if(
+        !event ||
+        event.version!==1 ||
+        !['MEMBER','COMMUNITY','ADMIN'].includes(event.scope) ||
+        !validRefreshTarget(event.target)
+    )return;
+
+    const prefix={
+        MEMBER:'member:',
+        COMMUNITY:'community:',
+        ADMIN:'admin:'
+    }[event.scope];
+
+    const sockets=await io.in(
+        prefix+event.target
+    ).fetchSockets();
+
+    if(!sockets.length)return;
+
+    const ids=[
+        ...new Set(
+            sockets.map(socket=>socket.data.memberId)
+        )
+    ];
+
+    const members=await q(
+        'SELECT id,"communityId" AS community,role FROM "User" WHERE id=ANY($1::text[])',
+        [ids]
+    );
+
+    const current=new Map(
+        members.map(member=>[member.id,member])
+    );
+
+    for(const socket of sockets){
+
+        const member=current.get(
+            socket.data.memberId
+        );
+
+        if(
+            !member ||
+            socket.data.expiresAt<=Date.now() ||
+            member.community!==socket.data.community ||
+            member.role!==socket.data.role
+        ){
+            socket.disconnect(true);
+            continue;
+        }
+
+        const authorized=
+            event.scope==='MEMBER'
+                ? member.id===event.target
+                : event.scope==='COMMUNITY'
+                    ? member.community===event.target
+                    : member.community===event.target
+                      && member.role==='ADMIN';
+
+        if(authorized){
+            socket.emit('refresh');
+        }
+    }
+}
+
+const sub=redis.duplicate();
+
+await sub.subscribe(REFRESH_CHANNEL);
+
+sub.on('message',(channel,message)=>{
+
+    if(channel===REFRESH_CHANNEL){
+        void deliverScopedRefresh(message).catch(()=>{
+            console.warn('Scoped refresh delivery failed');
+        });
+    }
+});await app.listen(4000,'0.0.0.0')}
 main();
