@@ -1,5 +1,44 @@
 const {Queue,Worker}=require('bullmq');const Redis=require('ioredis');const {Pool}=require('pg');const {randomUUID}=require('crypto');
-const connection=new Redis({host:process.env.REDIS_HOST,maxRetriesPerRequest:null});const db=new Pool({connectionString:process.env.DATABASE_URL});const queue=new Queue('maintenance',{connection});
+const connection=new Redis({
+    host:process.env.REDIS_HOST,
+    maxRetriesPerRequest:null
+});
+
+const db=new Pool({
+    connectionString:process.env.DATABASE_URL,
+    connectionTimeoutMillis:5000,
+    idleTimeoutMillis:30000,
+    max:10
+});
+
+const queue=new Queue('maintenance',{connection});
+
+function safeError(scope,error){
+    const code=String(error?.code||'UNKNOWN')
+        .replace(/[^a-zA-Z0-9_-]/g,'')
+        .slice(0,40);
+
+    const name=String(error?.name||'Error')
+        .replace(/[^a-zA-Z0-9_-]/g,'')
+        .slice(0,40);
+
+    console.error(
+        `[${scope}] ${name} (${code})`
+    );
+}
+
+db.on('error',(error)=>{
+    safeError('PostgreSQL idle connection',error);
+});
+
+connection.on('error',(error)=>{
+    safeError('Redis connection',error);
+});
+
+queue.on('error',(error)=>{
+    safeError('Maintenance queue',error);
+});
+
 
 const AI_URL=process.env.AI_URL||'http://ai:8000';
 const EMBEDDING_MODEL='nomic-embed-text';
@@ -696,6 +735,279 @@ async function processOverdueExchanges(){
     }
 }
 
+
+// Marketplace negotiation expiration and invalidation.
+async function processMarketplaceNegotiations(){
+
+    const {rows:candidates}=await db.query(`
+        SELECT n.id,n.listing_id
+        FROM marketplace_negotiations n
+
+        JOIN listings l
+            ON l.id=n.listing_id
+
+        JOIN "User" buyer
+            ON buyer.id=n.buyer_id
+
+        JOIN "User" seller
+            ON seller.id=n.seller_id
+
+        WHERE n.status IN ('PENDING','COUNTERED')
+
+        AND (
+            n.expires_at<=clock_timestamp()
+            OR l.status<>'OPEN'
+            OR l.kind<>'SALE'
+            OR l.revision<>n.listing_revision
+            OR l.community<>n.community
+            OR l.owner<>n.seller_id
+            OR (
+                l.expires_at IS NOT NULL
+                AND l.expires_at<=clock_timestamp()
+            )
+            OR buyer."communityId"<>n.community
+            OR seller."communityId"<>n.community
+        )
+
+        ORDER BY n.expires_at,n.id
+
+        LIMIT 100
+    `);
+
+    let expired=0;
+    let cancelled=0;
+    let skipped=0;
+
+    for(const candidate of candidates){
+
+        const c=await db.connect();
+
+        try{
+            await c.query('BEGIN');
+
+            // Match API lock order: listing before negotiation.
+            const {rows:listings}=await c.query(`
+                SELECT id,item,owner,community,
+                       kind,status,revision,expires_at
+                FROM listings
+                WHERE id=$1
+                FOR UPDATE SKIP LOCKED
+            `,[candidate.listing_id]);
+
+            if(!listings.length){
+                await c.query('ROLLBACK');
+                skipped++;
+                continue;
+            }
+
+            const listing=listings[0];
+
+            const {rows:negotiations}=await c.query(`
+                SELECT n.*,
+
+                    n.expires_at<=clock_timestamp()
+                        AS deadline_passed,
+
+                    (
+                        l.expires_at IS NOT NULL
+                        AND l.expires_at<=clock_timestamp()
+                    ) AS listing_expired,
+
+                    buyer."communityId"
+                        AS buyer_community,
+
+                    seller."communityId"
+                        AS seller_community
+
+                FROM marketplace_negotiations n
+
+                JOIN listings l
+                    ON l.id=n.listing_id
+
+                JOIN "User" buyer
+                    ON buyer.id=n.buyer_id
+
+                JOIN "User" seller
+                    ON seller.id=n.seller_id
+
+                WHERE n.id=$1
+                  AND n.listing_id=$2
+                  AND n.status IN ('PENDING','COUNTERED')
+
+                FOR UPDATE OF n SKIP LOCKED
+            `,[candidate.id,listing.id]);
+
+            if(!negotiations.length){
+                await c.query('ROLLBACK');
+                skipped++;
+                continue;
+            }
+
+            const n=negotiations[0];
+
+            let target=null;
+            let reason=null;
+
+            // Deadline expiration takes precedence.
+            if(n.deadline_passed){
+
+                target='EXPIRED';
+                reason='Negotiation deadline exceeded';
+
+            }else if(
+                listing.community!==n.community ||
+                listing.owner!==n.seller_id ||
+                listing.kind!=='SALE'
+            ){
+
+                target='CANCELLED';
+                reason='Listing is no longer eligible';
+
+            }else if(
+                n.buyer_community!==n.community ||
+                n.seller_community!==n.community
+            ){
+
+                target='CANCELLED';
+                reason='Participant community membership changed';
+
+            }else if(listing.status!=='OPEN'){
+
+                target='CANCELLED';
+                reason='Listing is no longer available';
+
+            }else if(n.listing_expired){
+
+                target='CANCELLED';
+                reason='Listing availability expired';
+
+            }else if(
+                listing.revision!==n.listing_revision
+            ){
+
+                target='CANCELLED';
+                reason='Listing changed after offer creation';
+            }
+
+            // Candidate may have changed since initial scan.
+            if(!target){
+                await c.query('ROLLBACK');
+                skipped++;
+                continue;
+            }
+
+            const {rows:updated}=await c.query(`
+                UPDATE marketplace_negotiations
+                SET status=$2,
+                    closed_at=now(),
+                    updated_at=now(),
+                    revision=revision+1
+
+                WHERE id=$1
+                  AND revision=$3
+                  AND status IN ('PENDING','COUNTERED')
+
+                RETURNING id,revision,current_price
+            `,[n.id,target,n.revision]);
+
+            if(!updated.length){
+                await c.query('ROLLBACK');
+                skipped++;
+                continue;
+            }
+
+            const closed=updated[0];
+
+            await c.query(`
+                INSERT INTO marketplace_negotiation_events(
+                    id,
+                    negotiation_id,
+                    actor_id,
+                    action,
+                    previous_status,
+                    new_status,
+                    price,
+                    note,
+                    revision
+                )
+                VALUES(
+                    $1,$2,NULL,
+                    $3,$4,$3,
+                    $5,$6,$7
+                )
+            `,[
+                randomUUID(),
+                n.id,
+                target,
+                n.status,
+                closed.current_price,
+                reason,
+                closed.revision
+            ]);
+
+            for(const member of [
+                n.buyer_id,n.seller_id
+            ]){
+
+                // Do not disclose listing details to a
+                // participant who has left the community.
+                const currentCommunity=
+                    member===n.buyer_id
+                        ? n.buyer_community
+                        : n.seller_community;
+
+                const message=
+                    currentCommunity!==n.community
+                        ? 'A marketplace negotiation was closed because community membership changed.'
+                        : 'Purchase offer '+
+                          target.toLowerCase()+
+                          ' for '+listing.item+
+                          ': '+reason;
+
+                await c.query(`
+                    INSERT INTO notifications(
+                        id,recipient,message
+                    )
+                    VALUES($1,$2,$3)
+                `,[
+                    randomUUID(),
+                    member,
+                    message
+                ]);
+            }
+
+            await c.query('COMMIT');
+
+            if(target==='EXPIRED')expired++;
+            else cancelled++;
+
+        }catch(error){
+
+            await c.query('ROLLBACK');
+            throw error;
+
+        }finally{
+
+            c.release();
+        }
+    }
+
+    console.log(
+        'Marketplace maintenance: '+
+        candidates.length+' candidates, '+
+        expired+' expired, '+
+        cancelled+' cancelled, '+
+        skipped+' skipped'
+    );
+
+    if(expired || cancelled){
+
+        await connection.publish(
+            'cighive:refresh','1'
+        );
+    }
+}
+
 const worker=new Worker('maintenance',async(job)=>{
 if(job.name==='match-scan'){
     await scanMatches();
@@ -705,6 +1017,7 @@ if(job.name==='match-scan'){
 if(job.name==='tick'){
     await recoverMissedHandovers();
     await processOverdueExchanges();
+    await processMarketplaceNegotiations();
 }
 
 const c=await db.connect();try{await c.query('BEGIN');const {rows:expiredReservations}=await c.query(`
@@ -753,7 +1066,14 @@ for(const l of expiredListings){
         ]
     );
 }
-await c.query('COMMIT');if(expiredListings.length || expiredReservations.length)await connection.publish('cighive:refresh','1')}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}},{connection});worker.on('failed',(j,e)=>console.error('Maintenance failed',e.message));queue.add('tick',{}, {repeat:{every:60000},attempts:5,backoff:{type:'exponential',delay:5000},removeOnComplete:100,removeOnFail:100}).catch(console.error);
+await c.query('COMMIT');if(expiredListings.length || expiredReservations.length)await connection.publish('cighive:refresh','1')}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}},{connection});worker.on('failed',(job,error)=>{
+    safeError('Maintenance job failed',error);
+});
+
+worker.on('error',(error)=>{
+    safeError('BullMQ worker',error);
+});
+queue.add('tick',{}, {repeat:{every:60000},attempts:5,backoff:{type:'exponential',delay:5000},removeOnComplete:100,removeOnFail:100}).catch(error=>safeError('Job scheduling',error));
 
 
 queue.add('match-scan',{},{
@@ -762,5 +1082,62 @@ queue.add('match-scan',{},{
     backoff:{type:'exponential',delay:5000},
     removeOnComplete:100,
     removeOnFail:100
-}).catch(console.error);
+}).catch(error=>safeError('Job scheduling',error));
 
+
+
+let shuttingDown=false;
+
+async function shutdownWorker(signal){
+
+    if(shuttingDown)return;
+
+    shuttingDown=true;
+
+    console.log(
+        'Worker shutdown requested: '+signal
+    );
+
+    const deadline=setTimeout(()=>{
+        console.error(
+            'Worker shutdown deadline exceeded'
+        );
+
+        process.exit(1);
+    },90000);
+
+    try{
+
+        await worker.close();
+
+        await queue.close();
+
+        await db.end();
+
+        await connection.quit();
+
+        clearTimeout(deadline);
+
+        console.log(
+            'Worker shutdown completed'
+        );
+
+        process.exit(0);
+
+    }catch(error){
+
+        clearTimeout(deadline);
+
+        safeError('Worker shutdown',error);
+
+        process.exit(1);
+    }
+}
+
+process.on('SIGTERM',()=>{
+    void shutdownWorker('SIGTERM');
+});
+
+process.on('SIGINT',()=>{
+    void shutdownWorker('SIGINT');
+});

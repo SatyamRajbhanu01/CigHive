@@ -3,4 +3,4 @@ WORKDIR /app
 COPY package.json .
 RUN npm install
 COPY main.cjs .
-CMD ["npm","start"]
+CMD ["node","main.cjs"]

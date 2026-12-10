@@ -47,6 +47,8 @@ services:
   worker:
     container_name: cighive-worker
     build: apps/worker
+    restart: unless-stopped
+    stop_grace_period: 100s
     environment:
       DATABASE_URL: postgresql://cighive:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be configured}@db:5432/cighive
       REDIS_HOST: redis
