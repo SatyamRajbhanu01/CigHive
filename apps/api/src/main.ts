@@ -2258,6 +2258,303 @@ async marketplaceSummary(
     };
 }
 
+
+@Get('marketplace/listings')
+async discoverMarketplace(
+    @Headers('authorization') h:string,
+    @Query() query:Record<string,unknown>
+) {
+    const u = await user(h);
+
+    const allowed = [
+        'q','kind','category','condition',
+        'min_price','max_price','negotiable',
+        'sort','page','limit'
+    ];
+
+    for (const key of Object.keys(query)) {
+        if (!allowed.includes(key))
+            fail('Unknown marketplace filter: '+key);
+
+        if (typeof query[key] !== 'string')
+            fail('Invalid marketplace filter: '+key);
+    }
+
+    const categories = [
+        'ALL','ELECTRONICS','BOOKS_STUDY',
+        'FURNITURE','CLOTHING','SPORTS',
+        'STATIONERY','KITCHEN','TOOLS',
+        'PERSONAL_CARE','ACCESSORIES','OTHER'
+    ];
+
+    const conditions = [
+        'ALL','NEW','LIKE_NEW','GOOD',
+        'FAIR','POOR','UNSPECIFIED'
+    ];
+
+    function choice(
+        key:string,
+        values:string[],
+        fallback:string
+    ):string {
+        const value = query[key] === undefined
+            ? fallback
+            : String(query[key]);
+
+        if (!values.includes(value))
+            fail('Invalid '+key);
+
+        return value;
+    }
+
+    function integer(
+        key:string,
+        fallback:number|null,
+        min:number,
+        max:number
+    ):number|null {
+        if (query[key] === undefined)
+            return fallback;
+
+        const raw = String(query[key]);
+
+        if (!/^[0-9]+$/.test(raw))
+            fail('Invalid '+key);
+
+        const value = Number(raw);
+
+        if (!Number.isSafeInteger(value) ||
+            value<min || value>max)
+            fail('Invalid '+key);
+
+        return value;
+    }
+
+    const search = query.q === undefined
+        ? ''
+        : String(query.q).trim();
+
+    if (search.length>100 ||
+        search.includes('\u0000'))
+        fail('Invalid marketplace search');
+
+    const kind = choice(
+        'kind',
+        ['ALL','SALE','WANTED'],
+        'ALL'
+    );
+
+    const category = choice(
+        'category',
+        categories,
+        'ALL'
+    );
+
+    const condition = choice(
+        'condition',
+        conditions,
+        'ALL'
+    );
+
+    const sort = choice(
+        'sort',
+        [
+            'RELEVANCE','NEWEST','OLDEST',
+            'PRICE_ASC','PRICE_DESC',
+            'RECENTLY_UPDATED'
+        ],
+        search ? 'RELEVANCE' : 'NEWEST'
+    );
+
+    const minPrice = integer(
+        'min_price',null,0,10000000
+    );
+
+    const maxPrice = integer(
+        'max_price',null,0,10000000
+    );
+
+    if (minPrice!==null &&
+        maxPrice!==null &&
+        minPrice>maxPrice)
+        fail('Minimum price cannot exceed maximum price');
+
+    const negotiableValue = choice(
+        'negotiable',
+        ['ALL','true','false'],
+        'ALL'
+    );
+
+    const negotiable = negotiableValue==='ALL'
+        ? null
+        : negotiableValue==='true';
+
+    const page = integer(
+        'page',1,1,100000
+    )!;
+
+    const limit = integer(
+        'limit',20,1,100
+    )!;
+
+    const args:any[] = [u.community];
+
+    const filters:string[] = [
+        'l.community=$1',
+        "l.status='OPEN'",
+        "l.kind IN ('SALE','WANTED')",
+        '(l.expires_at IS NULL OR l.expires_at>now())'
+    ];
+
+    function bind(value:unknown):string {
+        args.push(value);
+        return '$'+args.length;
+    }
+
+    if (kind!=='ALL')
+        filters.push('l.kind='+bind(kind));
+
+    if (category!=='ALL')
+        filters.push('l.category='+bind(category));
+
+    if (condition!=='ALL')
+        filters.push(
+            'l.item_condition='+bind(condition)
+        );
+
+    if (minPrice!==null)
+        filters.push('l.price>='+bind(minPrice));
+
+    if (maxPrice!==null)
+        filters.push('l.price<='+bind(maxPrice));
+
+    if (negotiable!==null)
+        filters.push(
+            'l.negotiable='+bind(negotiable)
+        );
+
+    let relevance = '0';
+
+    if (search) {
+        const searchParam = bind(search);
+
+        const itemMatch =
+            `strpos(lower(l.item),lower(${searchParam}::text))`;
+
+        const descriptionMatch =
+            `strpos(lower(l.description),lower(${searchParam}::text))`;
+
+        filters.push(
+            `(${itemMatch}>0 OR ${descriptionMatch}>0)`
+        );
+
+        relevance = `
+            CASE
+                WHEN lower(l.item)=lower(${searchParam}::text)
+                    THEN 100
+                WHEN ${itemMatch}=1
+                    THEN 80
+                WHEN ${itemMatch}>0
+                    THEN 60
+                WHEN ${descriptionMatch}>0
+                    THEN 30
+                ELSE 0
+            END
+        `;
+    }
+
+    const orders:Record<string,string> = {
+        RELEVANCE:
+            'search_relevance DESC,created_at DESC,id ASC',
+
+        NEWEST:
+            'created_at DESC,id ASC',
+
+        OLDEST:
+            'created_at ASC,id ASC',
+
+        PRICE_ASC:
+            'price ASC,created_at DESC,id ASC',
+
+        PRICE_DESC:
+            'price DESC,created_at DESC,id ASC',
+
+        RECENTLY_UPDATED:
+            'updated_at DESC,id ASC'
+    };
+
+    const where = filters.join(' AND ');
+
+    const limitParam = bind(limit);
+    const offsetParam = bind((page-1)*limit);
+
+    const [result] = await q(`
+        WITH filtered AS (
+            SELECT
+                l.id,l.owner,l.community,
+                l.item,l.description,l.price,
+                l.kind,l.status,l.category,
+                l.item_condition,l.negotiable,
+                l.currency,l.revision,
+                l.created_at,l.updated_at,
+                u.name AS owner_name,
+                ${relevance} AS search_relevance
+            FROM listings l
+            JOIN "User" u ON u.id=l.owner
+            WHERE ${where}
+        ),
+        paginated AS (
+            SELECT *
+            FROM filtered
+            ORDER BY ${orders[sort]}
+            LIMIT ${limitParam}
+            OFFSET ${offsetParam}
+        )
+        SELECT
+            (SELECT count(*)::int FROM filtered)
+                AS total,
+
+            COALESCE(
+                (
+                    SELECT jsonb_agg(
+                        to_jsonb(p)
+                        ORDER BY ${orders[sort]}
+                    )
+                    FROM paginated p
+                ),
+                '[]'::jsonb
+            ) AS listings
+    `,args);
+
+    const total = Number(result.total);
+
+    return {
+        listings:result.listings.map((listing:any)=>({
+            ...listing,
+            is_owner:listing.owner===u.id
+        })),
+
+        pagination:{
+            page,
+            limit,
+            total,
+            total_pages:Math.ceil(total/limit),
+            has_more:page*limit<total
+        },
+
+        filters:{
+            q:search,
+            kind,
+            category,
+            condition,
+            min_price:minPrice,
+            max_price:maxPrice,
+            negotiable,
+            sort
+        }
+    };
+}
+
 @Get('marketplace/listings/:id')
 async marketplaceListingDetails(
     @Headers('authorization') h:string,
