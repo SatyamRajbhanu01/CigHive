@@ -1,0 +1,736 @@
+*{box-sizing:border-box}body{margin:0;background:#f6f4eb;color:#203a31;font:16px system-ui,sans-serif}button,input,textarea,select{font:inherit}button{cursor:pointer;background:#234b3c;color:white;border:0;border-radius:9px;padding:12px 18px;font-weight:650;margin:6px 0}button:disabled{opacity:.5;cursor:wait}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #bd8c35}input,textarea,select{display:block;width:100%;padding:12px;border:1px solid #b9c4b7;border-radius:8px;background:white;margin-top:5px;color:#203a31}textarea{min-height:120px}label{display:block;margin:14px 0;font-size:14px;font-weight:600}h1,h2,h3{letter-spacing:-.035em}h1{font-size:clamp(30px,5vw,55px);line-height:1.05}h2{font-size:23px}.brand{font-size:27px;font-weight:800;letter-spacing:-1px;margin-bottom:32px}.eyebrow,small{font-size:12px;letter-spacing:.06em}.eyebrow{font-weight:700;color:#8b641e}.landing{min-height:100vh;display:grid;grid-template-columns:1fr 1fr;align-items:center;gap:8vw;padding:8vw}.landing h1{font-size:clamp(45px,7vw,100px);margin:25px 0}.landing p{max-width:400px;line-height:1.6}.tag{font-weight:700;margin-top:40px}.panel{background:#fffdf7;border:1px solid #e0e2d7;border-radius:16px;padding:24px;margin:16px 0;overflow-wrap:anywhere}.auth{max-width:450px;width:100%}.auth button{width:100%}.secondary{background:#e4eadf;color:#234b3c}.shell{display:grid;grid-template-columns:235px 1fr;min-height:100vh}aside{background:#173a30;color:#fff;padding:28px 20px}aside button{display:block;width:100%;text-align:left}.nav{background:transparent}.active{background:#426451}.content{padding:30px 5vw;max-width:1250px;width:100%}header{display:flex;justify-content:space-between;gap:10px;margin-bottom:30px}.hero{background:#e7e9d8;padding:40px;border-radius:22px}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px}.pill{background:#e7eadf;border-radius:20px;padding:5px 10px;font-size:12px;font-weight:700}.error{background:#fce5df;color:#842b24;padding:14px;border-radius:8px}progress{display:block;width:100%;accent-color:#234b3c;margin-top:12px}@media(max-width:700px){.landing,.shell{display:block}.landing{padding:25px}.content{padding:20px}aside{padding:15px;display:flex;flex-wrap:wrap;gap:5px}aside .brand{width:100%;margin:0}aside small{display:none}aside button{width:auto;font-size:12px;padding:8px}.hero{padding:24px}}
+
+
+/* Smart Availability */
+
+.match-card {
+    padding:20px;
+    margin:14px 0;
+    border:1px solid #d6dfd1;
+    background:#f5f7ef;
+    border-radius:12px;
+}
+
+.match-card .pill,
+.panel .pill {
+    display:inline-block;
+    margin:0 6px 6px 0;
+}
+
+.match-card small {
+    display:block;
+    line-height:1.6;
+}
+
+.danger {
+    background:#f5e2dd;
+    color:#963b30;
+}
+
+.danger:hover {
+    background:#efd0c8;
+}
+
+.action-row {
+    display:flex;
+    align-items:center;
+    flex-wrap:wrap;
+    gap:10px;
+    margin-top:14px;
+}
+
+
+
+/* Advanced exchange timeline */
+
+.ch-exchange-card {
+    margin-bottom: 20px;
+}
+
+.ch-exchange-heading,
+.ch-timeline-heading,
+.ch-pagination {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.ch-exchange-heading h2 {
+    margin: 12px 0 4px;
+}
+
+.ch-status {
+    display: inline-flex;
+    padding: 6px 11px;
+    border-radius: 20px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .05em;
+    background: #e5e7eb;
+    color: #374151;
+}
+
+.ch-status-borrowed,
+.ch-status-completed {
+    background: #dcfce7;
+    color: #166534;
+}
+
+.ch-status-accepted,
+.ch-status-handover_pending {
+    background: #dbeafe;
+    color: #1e40af;
+}
+
+.ch-status-due_soon {
+    background: #fef3c7;
+    color: #92400e;
+}
+
+.ch-status-overdue,
+.ch-status-cancelled {
+    background: #fee2e2;
+    color: #991b1b;
+}
+
+.ch-status-returned {
+    background: #ede9fe;
+    color: #5b21b6;
+}
+
+.ch-deadline {
+    display: grid;
+    gap: 6px;
+    border: 1px solid #bbd8c5;
+    border-radius: 12px;
+    background: #f0fdf4;
+    color: #166534;
+    padding: 16px;
+    margin: 16px 0;
+}
+
+.ch-deadline strong {
+    font-size: 26px;
+    font-variant-numeric: tabular-nums;
+}
+
+.ch-deadline-overdue {
+    background: #fef2f2;
+    border-color: #fecaca;
+    color: #991b1b;
+}
+
+.ch-timeline {
+    border-top: 1px solid #94a3b844;
+    padding-top: 20px;
+    margin-top: 20px;
+}
+
+.ch-exchange-summary {
+    display: grid;
+    grid-template-columns: repeat(3,minmax(0,1fr));
+    gap: 10px;
+    margin: 16px 0;
+}
+
+.ch-exchange-summary > div {
+    display: grid;
+    gap: 6px;
+    border: 1px solid #94a3b844;
+    border-radius: 12px;
+    padding: 14px;
+}
+
+.ch-exchange-summary strong {
+    font-size: 24px;
+}
+
+.ch-dispute-warning {
+    background: #fffbeb;
+    color: #92400e;
+    border: 1px solid #fde68a;
+    border-radius: 10px;
+    padding: 14px;
+    margin: 12px 0;
+}
+
+.ch-participants {
+    font-size: 13px;
+    padding: 8px 0;
+}
+
+.ch-reliability {
+    border: 1px solid #94a3b844;
+    border-radius: 8px;
+    padding: 12px;
+    margin: 12px 0;
+    font-size: 13px;
+}
+
+.ch-timeline-list {
+    list-style: none;
+    padding: 0;
+    margin: 24px 0;
+}
+
+.ch-timeline-list li {
+    position: relative;
+    border-left: 2px solid #94a3b855;
+    margin-left: 6px;
+    padding: 0 0 24px 24px;
+}
+
+.ch-timeline-list li:last-child {
+    border-color: transparent;
+    padding-bottom: 0;
+}
+
+.ch-timeline-dot {
+    position: absolute;
+    top: 3px;
+    left: -7px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #0d9488;
+}
+
+.ch-timeline-event {
+    display: grid;
+    gap: 6px;
+    overflow-wrap: anywhere;
+}
+
+.ch-timeline-event p {
+    margin: 0;
+    font-size: 13px;
+}
+
+.ch-history-label {
+    font-size: 11px;
+    opacity: .75;
+    font-style: italic;
+}
+
+.ch-pagination {
+    border-top: 1px solid #94a3b844;
+    padding-top: 16px;
+}
+
+@media(max-width:600px) {
+    .ch-exchange-summary {
+        grid-template-columns: 1fr;
+    }
+}
+
+
+
+/* Borrowing extension management */
+
+.ch-management {
+    border-top: 1px solid #94a3b844;
+    padding-top: 20px;
+    margin-top: 20px;
+}
+
+.ch-management h4 {
+    margin: 12px 0;
+}
+
+.ch-muted {
+    font-size: 13px;
+    opacity: .8;
+}
+
+.ch-management-form,
+.ch-extension-card {
+    border: 1px solid #94a3b844;
+    border-radius: 12px;
+    padding: 18px;
+    margin: 16px 0;
+}
+
+.ch-management-form {
+    display: grid;
+    gap: 12px;
+}
+
+.ch-extension-preview {
+    display: grid;
+    gap: 8px;
+    padding: 16px;
+    border-radius: 10px;
+    background: #eff6ff;
+    color: #1e40af;
+}
+
+.ch-extension-dates {
+    display: grid;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    gap: 12px;
+    padding: 12px 0;
+}
+
+.ch-extension-dates p {
+    font-size: 13px;
+    margin: 6px 0;
+}
+
+.ch-extension-pending {
+    background: #fef3c7;
+    color: #92400e;
+}
+
+.ch-extension-approved {
+    background: #dcfce7;
+    color: #166534;
+}
+
+.ch-extension-rejected {
+    background: #fee2e2;
+    color: #991b1b;
+}
+
+.ch-extension-cancelled,
+.ch-extension-expired {
+    background: #e5e7eb;
+    color: #475569;
+}
+
+.ch-success {
+    padding: 12px;
+    border-radius: 8px;
+    background: #dcfce7;
+    color: #166534;
+    font-size: 13px;
+}
+
+.ch-extension-card textarea,
+.ch-management-form textarea {
+    min-height: 90px;
+    resize: vertical;
+}
+
+@media(max-width:600px) {
+    .ch-extension-dates {
+        grid-template-columns: 1fr;
+    }
+}
+
+
+
+/* Exchange dispute management */
+
+.ch-dispute-card {
+    border: 1px solid #94a3b844;
+    border-radius: 12px;
+    padding: 18px;
+    margin: 14px 0;
+}
+
+.ch-dispute-description {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    line-height: 1.6;
+}
+
+.ch-dispute-open {
+    background: #fee2e2;
+    color: #991b1b;
+}
+
+.ch-dispute-under_review {
+    background: #fef3c7;
+    color: #92400e;
+}
+
+.ch-dispute-resolved {
+    background: #dcfce7;
+    color: #166534;
+}
+
+.ch-dispute-dismissed {
+    background: #e5e7eb;
+    color: #475569;
+}
+
+.ch-resolution {
+    padding: 14px;
+    margin-top: 14px;
+    border-radius: 10px;
+    background: #f0fdf4;
+    border: 1px solid #bbd8c5;
+    color: #166534;
+    overflow-wrap: anywhere;
+}
+
+.ch-resolution p {
+    white-space: pre-wrap;
+}
+
+.ch-dispute-warning p {
+    margin-bottom: 0;
+    line-height: 1.6;
+}
+
+.ch-management-form textarea {
+    min-height: 110px;
+}
+
+
+
+/* Live borrowing management */
+
+.ch-live-clock {
+    font-variant-numeric: tabular-nums;
+    letter-spacing: .04em;
+    font-size: clamp(26px,4vw,38px) !important;
+}
+
+.ch-deadline-soon {
+    background: #fffbeb;
+    color: #92400e;
+    border-color: #fde68a;
+}
+
+.ch-deadline p {
+    margin: 4px 0;
+    font-size: 13px;
+}
+
+.ch-escalation {
+    display: grid;
+    gap: 8px;
+    margin-top: 8px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.ch-escalation-track {
+    display: grid;
+    grid-template-columns: repeat(4,1fr);
+    gap: 5px;
+}
+
+.ch-escalation-track span {
+    height: 6px;
+    border-radius: 8px;
+    background: #94a3b855;
+}
+
+.ch-escalation-track .reached {
+    background: #dc2626;
+}
+
+.ch-reminder-card {
+    display: grid;
+    gap: 8px;
+    padding: 16px;
+    margin: 12px 0;
+    border: 1px solid #94a3b844;
+    border-left: 4px solid #64748b;
+    border-radius: 10px;
+}
+
+.ch-reminder-soon {
+    border-left-color: #d97706;
+}
+
+.ch-reminder-overdue {
+    border-left-color: #dc2626;
+}
+
+.ch-lifecycle-action {
+    display: grid;
+    gap: 8px;
+    align-items: start;
+}
+
+.ch-blocked-action {
+    color: #b45309;
+    font-size: 12px;
+    max-width: 280px;
+}
+
+.ch-lifecycle-action button:disabled {
+    cursor: not-allowed;
+    opacity: .55;
+}
+
+
+
+/* Administrator dispute dashboard */
+
+.ch-admin-dashboard {
+    display: grid;
+    gap: 18px;
+}
+
+.ch-admin-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 16px;
+}
+
+.ch-admin-heading h1 {
+    margin: 8px 0;
+}
+
+.ch-admin-scope {
+    display: grid;
+    gap: 7px;
+    padding: 18px;
+    border: 1px solid #94a3b855;
+    border-left: 4px solid #0d9488;
+    border-radius: 12px;
+}
+
+.ch-admin-stats {
+    display: grid;
+    grid-template-columns: repeat(4,minmax(0,1fr));
+    gap: 14px;
+}
+
+.ch-admin-stats > div {
+    display: grid;
+    justify-items: start;
+    gap: 14px;
+}
+
+.ch-admin-stats strong {
+    font-size: 32px;
+    font-variant-numeric: tabular-nums;
+}
+
+.ch-admin-filters {
+    display: grid;
+    grid-template-columns: 2fr 1fr auto;
+    gap: 14px;
+    align-items: end;
+}
+
+.ch-admin-dispute {
+    margin: 0;
+}
+
+.ch-admin-category {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: .04em;
+}
+
+.ch-admin-details {
+    display: grid;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    gap: 14px;
+    padding: 16px;
+    margin: 14px 0;
+    border: 1px solid #94a3b844;
+    border-radius: 10px;
+}
+
+.ch-admin-details > div {
+    display: grid;
+    gap: 6px;
+    overflow-wrap: anywhere;
+}
+
+.ch-admin-details strong {
+    font-size: 14px;
+}
+
+.ch-admin-identifiers {
+    display: grid;
+    gap: 8px;
+    padding: 14px;
+    border: 1px solid #94a3b844;
+    border-radius: 8px;
+}
+
+.ch-admin-identifiers code {
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+@media(max-width:900px) {
+    .ch-admin-stats {
+        grid-template-columns: repeat(2,minmax(0,1fr));
+    }
+
+    .ch-admin-filters {
+        grid-template-columns: 1fr;
+    }
+}
+
+@media(max-width:500px) {
+    .ch-admin-details {
+        grid-template-columns: 1fr;
+    }
+}
+
+
+
+/* Administrative dispute decisions */
+
+.ch-admin-decision {
+    display: grid;
+    gap: 14px;
+    padding: 18px;
+    margin-top: 14px;
+    border: 1px solid #94a3b855;
+    border-radius: 12px;
+}
+
+.ch-admin-decision h4 {
+    margin: 0;
+}
+
+.ch-admin-decision textarea {
+    min-height: 140px;
+    resize: vertical;
+    line-height: 1.6;
+}
+
+.ch-admin-decision-info {
+    display: grid;
+    gap: 6px;
+    padding: 16px;
+    border-radius: 10px;
+    background: #f1f5f9;
+    color: #334155;
+}
+
+.ch-admin-decision-info p {
+    font-size: 13px;
+    margin: 0 0 10px;
+}
+
+.ch-admin-final {
+    padding: 16px;
+    margin-top: 14px;
+    border-radius: 10px;
+    background: #f1f5f9;
+    color: #475569;
+}
+
+.ch-admin-final p {
+    margin-bottom: 0;
+}
+
+.ch-admin-decision button:disabled {
+    cursor: not-allowed;
+    opacity: .55;
+}
+
+
+
+/* Failed-handover recovery */
+
+.ch-recovery-panel {
+    display: grid;
+    gap: 14px;
+    padding: 20px;
+    border: 1px solid #fca5a5;
+    border-left: 4px solid #dc2626;
+    border-radius: 12px;
+    background: #fff7f7;
+    color: #7f1d1d;
+}
+
+.ch-recovery-label {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: .09em;
+}
+
+.ch-recovery-panel h4 {
+    font-size: 18px;
+    margin: 0;
+}
+
+.ch-recovery-panel p {
+    line-height: 1.6;
+    margin: 0;
+}
+
+.ch-recovery-effects {
+    padding: 14px;
+    border: 1px solid #fecaca;
+    border-radius: 8px;
+    background: #ffffff;
+}
+
+.ch-recovery-effects ul {
+    margin: 10px 0 0;
+    padding-left: 20px;
+    font-size: 13px;
+    line-height: 1.8;
+}
+
+.ch-recovery-confirm {
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 14px;
+    border: 1px solid #fca5a5;
+    border-radius: 8px;
+    background: #ffffff;
+    cursor: pointer;
+}
+
+.ch-recovery-confirm input[type="checkbox"] {
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+    margin: 2px 0 0;
+    accent-color: #dc2626;
+}
+
+.ch-recovery-confirm span {
+    font-size: 13px;
+    line-height: 1.6;
+}
+
+.ch-recovery-panel button:disabled {
+    opacity: .5;
+    cursor: not-allowed;
+}
+
+
+
+/* Administrator exchange timeline */
+
+.ch-admin-timeline-control {
+    display: grid;
+    gap: 12px;
+    margin-top: 24px;
+    padding-top: 20px;
+    border-top: 1px solid #94a3b855;
+}
+
+.ch-admin-timeline-notice {
+    display: grid;
+    gap: 8px;
+    padding: 16px;
+    border: 1px solid #99f6e4;
+    border-left: 4px solid #0d9488;
+    border-radius: 10px;
+    background: #f0fdfa;
+    color: #115e59;
+}
+
+.ch-admin-timeline-notice p {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.6;
+}
+
+.ch-admin-timeline-control .ch-timeline {
+    margin-top: 12px;
+}
+
