@@ -1,0 +1,13 @@
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE organizations(id text PRIMARY KEY, name text NOT NULL);
+CREATE TABLE communities(id text PRIMARY KEY, organization_id text NOT NULL REFERENCES organizations(id), name text NOT NULL);
+INSERT INTO organizations VALUES ('local','Local development organization');
+INSERT INTO communities VALUES ('local','local','Local community');
+CREATE TABLE "User"(id text PRIMARY KEY,email text UNIQUE NOT NULL,name text NOT NULL,password text NOT NULL,"communityId" text NOT NULL REFERENCES communities(id),role text NOT NULL DEFAULT 'USER',"createdAt" timestamp NOT NULL DEFAULT now());
+CREATE TABLE requests(id text PRIMARY KEY, community text NOT NULL REFERENCES communities(id), owner text NOT NULL REFERENCES "User"(id), description text NOT NULL,item text NOT NULL, intent text NOT NULL CHECK(intent IN ('BORROW','BUY')), budget integer CHECK(budget>=0), hours integer NOT NULL CHECK(hours>0), status text NOT NULL DEFAULT 'OPEN', created_at timestamptz DEFAULT now());
+CREATE TABLE offers(id text PRIMARY KEY, request_id text NOT NULL REFERENCES requests(id), provider text NOT NULL REFERENCES "User"(id), note text NOT NULL, price integer NOT NULL CHECK(price>=0), status text NOT NULL DEFAULT 'OPEN', UNIQUE(request_id,provider));
+CREATE TABLE exchanges(id text PRIMARY KEY, request_id text UNIQUE NOT NULL REFERENCES requests(id), borrower text NOT NULL REFERENCES "User"(id), provider text NOT NULL REFERENCES "User"(id), intent text NOT NULL, price integer NOT NULL, status text NOT NULL DEFAULT 'ACCEPTED', hours integer NOT NULL, due_at timestamptz, returned_at timestamptz, created_at timestamptz DEFAULT now());
+CREATE TABLE listings(id text PRIMARY KEY, community text NOT NULL REFERENCES communities(id), owner text NOT NULL REFERENCES "User"(id), item text NOT NULL, description text NOT NULL, price integer NOT NULL CHECK(price>=0), kind text NOT NULL CHECK(kind IN ('SALE','AVAILABLE','WANTED')), expires_at timestamptz, status text NOT NULL DEFAULT 'OPEN', created_at timestamptz DEFAULT now());
+CREATE TABLE notifications(id text PRIMARY KEY, recipient text NOT NULL REFERENCES "User"(id), message text NOT NULL, read_at timestamptz, created_at timestamptz DEFAULT now());
+CREATE TABLE reliability(id text PRIMARY KEY, exchange_id text UNIQUE NOT NULL REFERENCES exchanges(id), member text NOT NULL REFERENCES "User"(id), points integer NOT NULL, reason text NOT NULL);
+CREATE INDEX requests_scope ON requests(community,status); CREATE INDEX listings_scope ON listings(community,status); CREATE INDEX notifications_recipient ON notifications(recipient,created_at); CREATE INDEX exchange_due ON exchanges(status,due_at);
