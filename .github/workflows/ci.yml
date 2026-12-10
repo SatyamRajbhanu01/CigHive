@@ -1,0 +1,66 @@
+name: Compose smoke test
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Generate disposable environment
+        shell: bash
+        run: |
+          DB_PASSWORD=$(openssl rand -hex 24)
+          JWT_KEY=$(openssl rand -hex 48)
+          JOIN_CODE=$(openssl rand -hex 16)
+
+          echo "::add-mask::$DB_PASSWORD"
+          echo "::add-mask::$JWT_KEY"
+          echo "::add-mask::$JOIN_CODE"
+
+          {
+            echo "POSTGRES_PASSWORD=$DB_PASSWORD"
+            echo "JWT_SECRET=$JWT_KEY"
+            echo "COMMUNITY_JOIN_CODE=$JOIN_CODE"
+            echo "AI_PROVIDER=offline"
+            echo "OPENAI_API_KEY="
+          } > .env
+
+          echo "COMMUNITY_JOIN_CODE=$JOIN_CODE" >> "$GITHUB_ENV"
+
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+
+      - name: Build and start services
+        run: docker compose up --build -d
+
+      - name: Wait for API
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:4000/health; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+
+      - name: Run borrowing smoke test
+        run: node tests/smoke.cjs
+
+      - name: Collect service logs
+        if: always()
+        run: docker compose logs --tail=100
+
+      - name: Stop services
+        if: always()
+        run: docker compose down
