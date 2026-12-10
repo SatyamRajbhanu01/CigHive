@@ -588,8 +588,13 @@ async function generateEmbedding(
 async function saveEmbedding(
     table: 'requests' | 'listings',
     id: string,
-    text: string
+    text: string,
+    revision?: number
 ) {
+    if (table === 'listings' &&
+        (!Number.isInteger(revision) || revision! < 1))
+        return null;
+
     const vector = await generateEmbedding(
         text,
         table === 'requests' ? 'query' : 'document'
@@ -597,15 +602,22 @@ async function saveEmbedding(
 
     if (!vector) return null;
 
-    await q(
+    const args = table === 'listings'
+        ? [id, vector, EMBEDDING_MODEL, revision]
+        : [id, vector, EMBEDDING_MODEL];
+
+    const rows = await q(
         `UPDATE ${table}
          SET embedding=$2::vector,
              embedding_model=$3
-         WHERE id=$1`,
-        [id, vector, EMBEDDING_MODEL]
+         WHERE id=$1
+           AND status='OPEN'
+           ${table === 'listings' ? 'AND revision=$4' : ''}
+         RETURNING id`,
+        args
     );
 
-    return vector;
+    return rows.length ? vector : null;
 }
 
 function normalizedWords(text: string) {
@@ -2971,6 +2983,7 @@ async matches(
         `SELECT l.id, l.community, l.owner, l.item,
                 l.description, l.price, l.kind,
                 l.expires_at, l.status, l.created_at,
+                l.revision,
                 u.name AS owner_name,
                 l.embedding_model,
                 l.embedding IS NOT NULL AS has_embedding
@@ -3053,11 +3066,14 @@ async matches(
                                 `UPDATE listings
                                  SET embedding=$2::vector,
                                      embedding_model=$3
-                                 WHERE id=$1`,
+                                 WHERE id=$1
+                                   AND revision=$4
+                                   AND status='OPEN'`,
                                 [
                                     missing[i].id,
                                     JSON.stringify(v),
-                                    EMBEDDING_MODEL
+                                    EMBEDDING_MODEL,
+                                    missing[i].revision
                                 ]
                             );
                         }
@@ -3073,14 +3089,15 @@ async matches(
 
     if (requestVector && candidates.length) {
         const rows = await q(
-            `SELECT id,
+            `SELECT id,revision,
                     1 - (embedding <=> $1::vector)
                     AS similarity
              FROM listings
              WHERE community=$2
                AND id=ANY($3::text[])
                AND embedding IS NOT NULL
-               AND embedding_model=$4`,
+               AND embedding_model=$4
+               AND status='OPEN'`,
             [
                 requestVector,
                 u.community,
@@ -3092,7 +3109,14 @@ async matches(
         for (const row of rows) {
             const value = Number(row.similarity);
 
-            if (Number.isFinite(value)) {
+            const snapshot = candidates.find(
+                l => l.id === row.id
+            );
+
+            if (snapshot &&
+                snapshot.revision === row.revision &&
+                row.similarity !== null &&
+                Number.isFinite(value)) {
                 similarities.set(
                     row.id,
                     Math.max(0, Math.min(1, value))
@@ -3101,9 +3125,72 @@ async matches(
         }
     }
 
+    const [currentRequest] = await q(`
+        SELECT id
+        FROM requests
+        WHERE id=$1
+          AND owner=$2
+          AND community=$3
+          AND status='OPEN'
+          AND NOT EXISTS (
+              SELECT 1 FROM availability_reservations a
+              WHERE a.request_id=$1
+                AND a.status IN (
+                    'PENDING','CONFIRMED','ACTIVE'
+                )
+          )
+    `,[r.id,u.id,u.community]);
+
+    if (!currentRequest || !candidates.length)
+        return [];
+
+    const currentListings = await q(`
+        SELECT l.id,l.revision,l.item,l.description,
+               l.price,l.kind
+        FROM listings l
+        WHERE l.community=$1
+          AND l.owner<>$2
+          AND l.kind=$3
+          AND l.status='OPEN'
+          AND ($4::int IS NULL OR l.price<=$4)
+          AND l.id=ANY($6::text[])
+          AND (
+              l.expires_at IS NULL OR l.expires_at>now()
+          )
+          AND (
+              l.kind<>'AVAILABLE' OR (
+                  l.available_from<=now()
+                  AND l.expires_at>=
+                      now()+$5::int*interval '1 hour'
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM availability_reservations a
+              WHERE a.listing_id=l.id
+                AND a.status IN (
+                    'PENDING','CONFIRMED','ACTIVE'
+                )
+          )
+    `,[...filters,candidates.map(l=>l.id)]);
+
+    const currentById = new Map(
+        currentListings.map(l=>[l.id,l])
+    );
+
+    const validCandidates = candidates.filter(l=>{
+        const current = currentById.get(l.id);
+
+        return current &&
+            current.revision===l.revision &&
+            current.item===l.item &&
+            current.description===l.description &&
+            current.price===l.price &&
+            current.kind===l.kind;
+    });
+
     const queryWords = normalizedWords(r.item);
 
-    return candidates.map(l => {
+    return validCandidates.map(l => {
         const listingWords = normalizedWords(
             l.item + ' ' + l.description
         );

@@ -52,14 +52,21 @@ async function ensureEmbedding(table,row){
 
         const vector=JSON.stringify(v);
 
-        await db.query(`
+        const args=table==='listings'
+            ? [row.id,vector,EMBEDDING_MODEL,row.revision]
+            : [row.id,vector,EMBEDDING_MODEL];
+
+        const saved=await db.query(`
             UPDATE ${table}
             SET embedding=$2::vector,
                 embedding_model=$3
             WHERE id=$1
-        `,[row.id,vector,EMBEDDING_MODEL]);
+              AND status='OPEN'
+              ${table==='listings' ? 'AND revision=$4' : ''}
+            RETURNING id
+        `,args);
 
-        return vector;
+        return saved.rowCount ? vector : null;
 
     }catch(e){
         console.warn('Embedding fallback:',e.message);
@@ -72,6 +79,7 @@ async function scanMatches(){
         SELECT
             r.id AS request_id,
             l.id AS listing_id,
+            l.revision AS listing_revision,
             r.owner AS requester,
             r.item AS request_item,
             l.item AS listing_item,
@@ -121,18 +129,24 @@ async function scanMatches(){
     const cache=new Map();
     let sent=0;
 
-    async function vector(table,id){
-        const key=table+':'+id;
+    async function vector(table,id,revision){
+        if(!['requests','listings'].includes(table))
+            throw Error('Invalid embedding table');
+
+        const key=table+':'+id+':'+(revision??'request');
 
         if(cache.has(key))return cache.get(key);
 
         const {rows}=await db.query(`
             SELECT id,item,description,
+                   ${table==='listings' ? 'revision,' : ''}
                    embedding::text AS embedding,
                    embedding_model
             FROM ${table}
             WHERE id=$1
-        `,[id]);
+              AND status='OPEN'
+              ${table==='listings' ? 'AND revision=$2' : ''}
+        `,table==='listings' ? [id,revision] : [id]);
 
         const v=rows.length
             ? await ensureEmbedding(table,rows[0])
@@ -158,7 +172,8 @@ async function scanMatches(){
         );
 
         const lv=await vector(
-            'listings',pair.listing_id
+            'listings',pair.listing_id,
+            pair.listing_revision
         );
 
         let semantic=null;
@@ -210,6 +225,10 @@ async function scanMatches(){
             const compatible=r && l &&
                 r.status==='OPEN' &&
                 l.status==='OPEN' &&
+                l.revision===pair.listing_revision &&
+                l.item===pair.listing_item &&
+                l.description===pair.listing_description &&
+                r.item===pair.request_item &&
                 r.community===l.community &&
                 r.owner!==l.owner &&
                 (r.budget===null || l.price<=r.budget) &&
