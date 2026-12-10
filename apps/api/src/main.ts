@@ -2282,6 +2282,273 @@ async marketplaceListingDetails(
     };
 }
 
+
+@Patch('marketplace/listings/:id')
+async editMarketplaceListing(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    const u = await user(h);
+
+    if (!b || typeof b !== 'object' || Array.isArray(b))
+        fail('Invalid listing update');
+
+    const allowed = [
+        'revision','item','description','price',
+        'category','item_condition','negotiable'
+    ];
+
+    for (const key of Object.keys(b)) {
+        if (!allowed.includes(key))
+            fail('Field cannot be updated: '+key);
+    }
+
+    if (!Number.isInteger(b.revision) || b.revision<1)
+        fail('Valid listing revision required');
+
+    const fields = Object.keys(b).filter(
+        key => key !== 'revision'
+    );
+
+    if (!fields.length)
+        fail('No editable fields supplied');
+
+    const categories = [
+        'ELECTRONICS','BOOKS_STUDY','FURNITURE',
+        'CLOTHING','SPORTS','STATIONERY','KITCHEN',
+        'TOOLS','PERSONAL_CARE','ACCESSORIES','OTHER'
+    ];
+
+    const conditions = [
+        'NEW','LIKE_NEW','GOOD','FAIR',
+        'POOR','UNSPECIFIED'
+    ];
+
+    const result = await tx(async c => {
+        const [listing] = await q(`
+            SELECT id,owner,community,kind,status,
+                   item,description,price,category,
+                   item_condition,negotiable,revision
+            FROM listings
+            WHERE id=$1
+              AND community=$2
+              AND kind IN ('SALE','WANTED')
+            FOR UPDATE
+        `,[id,u.community],c);
+
+        if (!listing)
+            fail('Marketplace listing not found',404);
+
+        if (listing.owner!==u.id)
+            fail('Only the listing owner can edit it',403);
+
+        if (listing.status!=='OPEN')
+            fail('Only open listings can be edited',409);
+
+        if (listing.revision!==b.revision)
+            fail('Listing has changed. Refresh and retry.',409);
+
+        const next = {...listing};
+
+        if ('item' in b) {
+            if (typeof b.item!=='string' ||
+                !b.item.trim() || b.item.trim().length>100)
+                fail('Item must contain 1-100 characters');
+
+            next.item=b.item.trim();
+        }
+
+        if ('description' in b) {
+            if (typeof b.description!=='string' ||
+                !b.description.trim() ||
+                b.description.trim().length>500)
+                fail('Description must contain 1-500 characters');
+
+            next.description=b.description.trim();
+        }
+
+        if ('price' in b) {
+            if (!Number.isInteger(b.price) ||
+                b.price<0 || b.price>10000000)
+                fail('Invalid listing price');
+
+            next.price=b.price;
+        }
+
+        if ('category' in b) {
+            if (!categories.includes(b.category))
+                fail('Invalid marketplace category');
+
+            next.category=b.category;
+        }
+
+        if ('item_condition' in b) {
+            if (!conditions.includes(b.item_condition))
+                fail('Invalid item condition');
+
+            if (listing.kind==='WANTED' &&
+                b.item_condition!=='UNSPECIFIED')
+                fail('Wanted listings cannot specify item condition');
+
+            next.item_condition=b.item_condition;
+        }
+
+        if ('negotiable' in b) {
+            if (typeof b.negotiable!=='boolean')
+                fail('Negotiable must be a boolean');
+
+            next.negotiable=b.negotiable;
+        }
+
+        const changed = fields.some(
+            key => next[key]!==listing[key]
+        );
+
+        if (!changed)
+            fail('No listing changes detected');
+
+        const textChanged =
+            next.item!==listing.item ||
+            next.description!==listing.description ||
+            next.category!==listing.category ||
+            next.item_condition!==listing.item_condition;
+
+        const [updated] = await q(`
+            UPDATE listings
+            SET item=$2,
+                description=$3,
+                price=$4,
+                category=$5,
+                item_condition=$6,
+                negotiable=$7,
+                embedding=CASE
+                    WHEN $8::boolean THEN NULL
+                    ELSE embedding
+                END,
+                embedding_model=CASE
+                    WHEN $8::boolean THEN NULL
+                    ELSE embedding_model
+                END,
+                revision=revision+1,
+                updated_at=now()
+            WHERE id=$1
+            RETURNING id,owner,community,item,
+                      description,price,kind,status,
+                      category,item_condition,
+                      negotiable,currency,revision,
+                      created_at,updated_at
+        `,[
+            id,next.item,next.description,next.price,
+            next.category,next.item_condition,
+            next.negotiable,textChanged
+        ],c);
+
+        return updated;
+    });
+
+    await signal();
+
+    return result;
+}
+
+private async closeMarketplaceListing(
+    h:string,
+    id:string,
+    b:any,
+    target:'CANCELLED'|'ARCHIVED'
+) {
+    const u = await user(h);
+
+    if (!b || typeof b!=='object' || Array.isArray(b))
+        fail('Invalid listing action');
+
+    if (Object.keys(b).some(key=>key!=='revision'))
+        fail('Unsupported listing action field');
+
+    if (!Number.isInteger(b.revision) || b.revision<1)
+        fail('Valid listing revision required');
+
+    const result = await tx(async c => {
+        const [listing] = await q(`
+            SELECT id,owner,community,kind,status,revision
+            FROM listings
+            WHERE id=$1
+              AND community=$2
+              AND kind IN ('SALE','WANTED')
+            FOR UPDATE
+        `,[id,u.community],c);
+
+        if (!listing)
+            fail('Marketplace listing not found',404);
+
+        if (listing.owner!==u.id)
+            fail('Only the listing owner can manage it',403);
+
+        if (listing.revision!==b.revision)
+            fail('Listing has changed. Refresh and retry.',409);
+
+        const eligible = target==='CANCELLED'
+            ? listing.status==='OPEN'
+            : ['OPEN','CANCELLED','EXPIRED'].includes(
+                listing.status
+              );
+
+        if (!eligible)
+            fail('Listing cannot be changed from its current status',409);
+
+        const [updated] = await q(`
+            UPDATE listings
+            SET status=$2,
+                cancelled_at=CASE
+                    WHEN $2='CANCELLED' THEN now()
+                    ELSE cancelled_at
+                END,
+                archived_at=CASE
+                    WHEN $2='ARCHIVED' THEN now()
+                    ELSE archived_at
+                END,
+                revision=revision+1,
+                updated_at=now()
+            WHERE id=$1
+            RETURNING id,owner,community,item,
+                      description,price,kind,status,
+                      category,item_condition,
+                      negotiable,currency,revision,
+                      created_at,updated_at,
+                      cancelled_at,archived_at
+        `,[id,target],c);
+
+        return updated;
+    });
+
+    await signal();
+
+    return result;
+}
+
+@Post('marketplace/listings/:id/cancel')
+async cancelMarketplaceListing(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    return this.closeMarketplaceListing(
+        h,id,b,'CANCELLED'
+    );
+}
+
+@Post('marketplace/listings/:id/archive')
+async archiveMarketplaceListing(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    return this.closeMarketplaceListing(
+        h,id,b,'ARCHIVED'
+    );
+}
+
 @Get('availability')
 async availability(@Headers('authorization') h:string) {
     const u = await user(h);
