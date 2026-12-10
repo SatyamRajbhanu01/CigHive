@@ -1,0 +1,2890 @@
+import 'reflect-metadata';
+import { Controller, Get, Post, Patch, Body, Param, Headers, Module, HttpException, Query} from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
+import { Pool, PoolClient } from 'pg';
+import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
+import jwt from 'jsonwebtoken';
+import { Server } from 'socket.io';
+import { Redis } from 'ioredis';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
+const db=new Pool({connectionString:process.env.DATABASE_URL}); const secret=process.env.JWT_SECRET!; const redis=new Redis({host:process.env.REDIS_HOST||'redis'}); let io:Server;
+const fail=(message:string,status=400):never=>{throw new HttpException(message,status)};
+const str=(x:unknown,max=500):string=>typeof x==='string'&&x.trim()&&x.length<=max?x.trim():fail('Invalid text');
+const num=(x:unknown,min=0,max=10000000):number=>typeof x==='number'&&Number.isInteger(x)&&x>=min&&x<=max?x:fail('Invalid number');
+const q=async(sql:string,args:any[]=[],c:Pool|PoolClient=db)=>(await c.query(sql,args)).rows;
+async function tx<T>(f:(c:PoolClient)=>Promise<T>){const c=await db.connect();try{await c.query('BEGIN');const v=await f(c);await c.query('COMMIT');return v}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}}
+async function user(h:string){try{const p=jwt.verify(h?.replace(/^Bearer /,''),secret,{algorithms:['HS256']}) as jwt.JwtPayload;const [u]=await q('SELECT id,name,"communityId" AS community,role FROM "User" WHERE id=$1',[p.sub]);if(u)return u}catch{}return fail('Unauthorized',401)}
+
+async function disputeAdmin(h:string){
+    const u=await user(h);
+
+    if(u.role!=='ADMIN')
+        fail('Administrator access required',403);
+
+    return u;
+}
+
+async function notify(c:Pool|PoolClient,id:string,message:string){await q('INSERT INTO notifications(id,recipient,message) VALUES($1,$2,$3)',[randomUUID(),id,message],c)}
+async function signal(){try{await redis.publish('cighive:refresh','1')}catch{}}
+function token(id:string){return jwt.sign({},secret,{subject:id,expiresIn:'2h',algorithm:'HS256'})}
+
+
+async function changeDisputeStatus(
+    h:string,
+    id:string,
+    action:'REVIEW'|'RESOLVE'|'DISMISS',
+    body:any
+){
+    const u=await disputeAdmin(h);
+
+    const resolution=action==='REVIEW'
+        ?null
+        :str(body?.resolution,2000);
+
+    if(resolution!==null && resolution.length<10)
+        fail(
+            'Resolution must contain at least 10 characters',
+            400
+        );
+
+    const next=action==='REVIEW'
+        ?'UNDER_REVIEW'
+        :action==='RESOLVE'
+            ?'RESOLVED'
+            :'DISMISSED';
+
+    await tx(async c=>{
+
+        const [ref]=await q(`
+            SELECT d.exchange_id
+            FROM exchange_disputes d
+            JOIN exchanges e
+                ON e.id=d.exchange_id
+            JOIN requests r
+                ON r.id=e.request_id
+            WHERE d.id=$1
+            AND r.community=$2
+        `,[id,u.community],c);
+
+        if(!ref)
+            fail('Dispute not found',404);
+
+        const [e]=await q(`
+            SELECT e.*,r.item
+            FROM exchanges e
+            JOIN requests r
+                ON r.id=e.request_id
+            WHERE e.id=$1
+            AND r.community=$2
+            FOR UPDATE OF e
+        `,[ref.exchange_id,u.community],c);
+
+        if(!e)
+            fail('Exchange not found',404);
+
+        if(u.id===e.borrower || u.id===e.provider)
+            fail(
+                'Administrators cannot adjudicate their own exchanges',
+                403
+            );
+
+        const [d]=await q(`
+            SELECT *
+            FROM exchange_disputes
+            WHERE id=$1
+            AND exchange_id=$2
+            FOR UPDATE
+        `,[id,e.id],c);
+
+        if(!d)
+            fail('Dispute not found',404);
+
+        if(action==='REVIEW' && d.status!=='OPEN')
+            fail('Only open disputes can enter review',409);
+
+        if(action!=='REVIEW' &&
+           d.status!=='UNDER_REVIEW')
+            fail(
+                'Dispute must be under review before a final decision',
+                409
+            );
+
+        if(action==='REVIEW'){
+            await q(`
+                UPDATE exchange_disputes
+                SET status='UNDER_REVIEW',
+                    updated_at=now()
+                WHERE id=$1
+            `,[id],c);
+        }else{
+            await q(`
+                UPDATE exchange_disputes
+                SET status=$2,
+                    resolution=$3,
+                    resolved_by=$4,
+                    resolved_at=now(),
+                    updated_at=now()
+                WHERE id=$1
+            `,[id,next,resolution,u.id],c);
+        }
+
+        await q(`
+            INSERT INTO exchange_events(
+                id,exchange_id,actor_id,
+                event_type,details
+            )
+            VALUES($1,$2,$3,$4,$5::jsonb)
+        `,[
+            randomUUID(),
+            e.id,
+            u.id,
+            'DISPUTE_'+next,
+            JSON.stringify({
+                dispute_id:id,
+                previous_dispute_status:d.status,
+                new_dispute_status:next,
+                resolution
+            })
+        ],c);
+
+        const message=
+            'Dispute '+next.toLowerCase()
+                .replace('_',' ')+
+            ' for '+e.item;
+
+        await notify(c,e.borrower,message);
+        await notify(c,e.provider,message);
+    });
+
+    await signal();
+
+    return {
+        ok:true,
+        id,
+        status:next
+    };
+}
+
+
+async function buildExchangeTimeline(
+    h:string,
+    id:string,
+    admin:boolean,
+    pageValue:any,
+    limitValue:any
+){
+    const u=admin
+        ?await disputeAdmin(h)
+        :await user(h);
+
+    const page=Number(pageValue ?? 1);
+    const limit=Number(limitValue ?? 50);
+
+    if(!Number.isInteger(page) ||
+       page<1 || page>100000 ||
+       !Number.isInteger(limit) ||
+       limit<1 || limit>100){
+        fail('Invalid timeline pagination',400);
+    }
+
+    const offset=(page-1)*limit;
+
+    const [e]=await q(`
+        SELECT
+            e.id,e.status,e.intent,
+            e.borrower,e.provider,
+            e.created_at,e.handover_at,
+            e.returned_at,e.completed_at,
+            e.cancelled_at,e.due_at,
+            e.original_due_at,
+            r.item,
+            borrower.name AS borrower_name,
+            provider.name AS provider_name
+        FROM exchanges e
+        JOIN requests r
+            ON r.id=e.request_id
+        JOIN "User" borrower
+            ON borrower.id=e.borrower
+        JOIN "User" provider
+            ON provider.id=e.provider
+        WHERE e.id=$1
+        AND r.community=$2
+        AND (
+            $4::boolean
+            OR e.borrower=$3
+            OR e.provider=$3
+        )
+    `,[id,u.community,u.id,admin]);
+
+    if(!e)
+        fail('Exchange not found',404);
+
+    const timelineSQL=`
+        WITH target AS (
+            SELECT *
+            FROM exchanges
+            WHERE id=$1
+        ),
+        timeline AS (
+
+            -- Persisted activity events
+
+            SELECT
+                ev.id,
+                ev.event_type,
+                ev.actor_id,
+                COALESCE(a.name,'System') AS actor_name,
+                ev.previous_status,
+                ev.new_status,
+                ev.details,
+                ev.created_at,
+                'RECORDED'::text AS source,
+                false AS reconstructed,
+                10 AS sort_priority
+            FROM exchange_events ev
+            LEFT JOIN "User" a
+                ON a.id=ev.actor_id
+            WHERE ev.exchange_id=$1
+
+            UNION ALL
+
+            -- Historical acceptance milestone
+
+            SELECT
+                'accepted:'||e.id,
+                'EXCHANGE_ACCEPTED',
+                NULL::text,
+                'Unknown',
+                NULL::text,
+                'ACCEPTED',
+                jsonb_build_object(
+                    'basis','exchange.created_at'
+                ),
+                e.created_at,
+                'RECONSTRUCTED',
+                true,
+                0
+            FROM target e
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM exchange_events ev
+                WHERE ev.exchange_id=e.id
+                AND ev.event_type='EXCHANGE_ACCEPTED'
+            )
+
+            UNION ALL
+
+            -- Historical handover milestone
+
+            SELECT
+                'handover:'||e.id,
+                'HANDOVER_CONFIRMED',
+                NULL::text,
+                'Unknown',
+                NULL::text,
+                CASE
+                    WHEN e.intent='BUY'
+                    THEN 'COMPLETED'
+                    ELSE 'BORROWED'
+                END,
+                jsonb_build_object(
+                    'basis','exchange.handover_at'
+                ),
+                e.handover_at,
+                'RECONSTRUCTED',
+                true,
+                5
+            FROM target e
+            WHERE e.handover_at IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM exchange_events ev
+                WHERE ev.exchange_id=e.id
+                AND ev.event_type='STATUS_CHANGED'
+                AND ev.previous_status='HANDOVER_PENDING'
+                AND ev.new_status IN (
+                    'BORROWED','COMPLETED'
+                )
+            )
+
+            UNION ALL
+
+            -- Historical return milestone
+
+            SELECT
+                'returned:'||e.id,
+                'RESOURCE_RETURNED',
+                NULL::text,
+                'Unknown',
+                NULL::text,
+                'RETURNED',
+                jsonb_build_object(
+                    'basis','exchange.returned_at'
+                ),
+                e.returned_at,
+                'RECONSTRUCTED',
+                true,
+                5
+            FROM target e
+            WHERE e.returned_at IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM exchange_events ev
+                WHERE ev.exchange_id=e.id
+                AND ev.new_status='RETURNED'
+            )
+
+            UNION ALL
+
+            -- Historical completion milestone
+
+            SELECT
+                'completed:'||e.id,
+                'EXCHANGE_COMPLETED',
+                NULL::text,
+                'Unknown',
+                NULL::text,
+                'COMPLETED',
+                jsonb_build_object(
+                    'basis','exchange.completed_at'
+                ),
+                e.completed_at,
+                'RECONSTRUCTED',
+                true,
+                20
+            FROM target e
+            WHERE e.completed_at IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM exchange_events ev
+                WHERE ev.exchange_id=e.id
+                AND ev.new_status='COMPLETED'
+            )
+
+            UNION ALL
+
+            -- Historical cancellation milestone
+
+            SELECT
+                'cancelled:'||e.id,
+                'EXCHANGE_CANCELLED',
+                NULL::text,
+                'Unknown',
+                NULL::text,
+                'CANCELLED',
+                jsonb_build_object(
+                    'basis','exchange.cancelled_at',
+                    'reason',e.cancellation_reason
+                ),
+                e.cancelled_at,
+                'RECONSTRUCTED',
+                true,
+                20
+            FROM target e
+            WHERE e.cancelled_at IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM exchange_events ev
+                WHERE ev.exchange_id=e.id
+                AND ev.new_status='CANCELLED'
+            )
+
+            UNION ALL
+
+            -- Persisted reminder history
+
+            SELECT
+                'reminder:'||m.id,
+                'REMINDER_SENT',
+                NULL::text,
+                'System',
+                NULL::text,
+                NULL::text,
+                jsonb_build_object(
+                    'reminder_type',m.reminder_type,
+                    'deadline_at',m.deadline_at,
+                    'escalation_level',m.escalation_level,
+                    'recipient',m.recipient
+                ),
+                m.created_at,
+                'REMINDER',
+                false,
+                30
+            FROM exchange_reminders m
+            WHERE m.exchange_id=$1
+            AND (
+                $3::boolean
+                OR m.recipient=$2
+            )
+
+            UNION ALL
+
+            -- Reliability outcome
+
+            SELECT
+                'reliability:'||rel.id,
+                'RELIABILITY_UPDATED',
+                NULL::text,
+                'System',
+                NULL::text,
+                NULL::text,
+                jsonb_build_object(
+                    'member',rel.member,
+                    'points',rel.points,
+                    'reason',rel.reason,
+                    'basis','exchange.completed_at'
+                ),
+                e.completed_at,
+                'RELIABILITY',
+                true,
+                40
+            FROM reliability rel
+            JOIN target e
+                ON e.id=rel.exchange_id
+            WHERE e.completed_at IS NOT NULL
+        )
+    `;
+
+    const rows=await q(
+        timelineSQL+`
+            SELECT
+                id,event_type,
+                actor_id,actor_name,
+                previous_status,new_status,
+                details,created_at,
+                source,reconstructed,
+                count(*) OVER()::integer
+                    AS total_count
+            FROM timeline
+            ORDER BY
+                created_at ASC,
+                sort_priority ASC,
+                id ASC
+            LIMIT $4 OFFSET $5
+        `,
+        [id,u.id,admin,limit,offset]
+    );
+
+    let total=rows.length
+        ?Number(rows[0].total_count)
+        :0;
+
+    if(!rows.length && offset>0){
+        const [count]=await q(
+            timelineSQL+`
+                SELECT count(*)::integer AS total
+                FROM timeline
+            `,
+            [id,u.id,admin]
+        );
+
+        total=Number(count.total);
+    }
+
+    const events=rows.map((row:any)=>{
+        const {total_count,...event}=row;
+        return event;
+    });
+
+    const [extensionSummary]=await q(`
+        SELECT
+            count(*)::integer AS total,
+            count(*) FILTER (
+                WHERE status='PENDING'
+            )::integer AS pending,
+            count(*) FILTER (
+                WHERE status='APPROVED'
+            )::integer AS approved
+        FROM exchange_extensions
+        WHERE exchange_id=$1
+    `,[id]);
+
+    const [disputeSummary]=await q(`
+        SELECT
+            count(*)::integer AS total,
+            count(*) FILTER (
+                WHERE status IN (
+                    'OPEN','UNDER_REVIEW'
+                )
+            )::integer AS active
+        FROM exchange_disputes
+        WHERE exchange_id=$1
+    `,[id]);
+
+    const reliability=await q(`
+        SELECT member,points,reason
+        FROM reliability
+        WHERE exchange_id=$1
+    `,[id]);
+
+    return {
+        exchange:e,
+        summary:{
+            extensions:extensionSummary,
+            disputes:disputeSummary,
+            reliability
+        },
+        pagination:{
+            page,
+            limit,
+            total,
+            total_pages:Math.ceil(total/limit),
+            has_more:offset+events.length<total
+        },
+        events
+    };
+}
+
+const EMBEDDING_MODEL = 'nomic-embed-text';
+
+async function generateEmbedding(
+    text: string,
+    kind: 'query' | 'document'
+): Promise<string | null> {
+    try {
+        const prefix = kind === 'query'
+            ? 'search_query: '
+            : 'search_document: ';
+
+        const response = await fetch(
+            process.env.AI_URL + '/embed',
+            {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    texts: [prefix + text.slice(0, 900)]
+                }),
+                signal: AbortSignal.timeout(50000)
+            }
+        );
+
+        if (!response.ok) return null;
+
+        const data: any = await response.json();
+        const vector = data.embeddings?.[0];
+
+        if (
+            data.model !== EMBEDDING_MODEL ||
+            !Array.isArray(vector) ||
+            vector.length !== 768 ||
+            !vector.every(
+                (v: unknown) =>
+                    typeof v === 'number' &&
+                    Number.isFinite(v)
+            )
+        ) return null;
+
+        return JSON.stringify(vector);
+
+    } catch {
+        return null;
+    }
+}
+
+async function saveEmbedding(
+    table: 'requests' | 'listings',
+    id: string,
+    text: string
+) {
+    const vector = await generateEmbedding(
+        text,
+        table === 'requests' ? 'query' : 'document'
+    );
+
+    if (!vector) return null;
+
+    await q(
+        `UPDATE ${table}
+         SET embedding=$2::vector,
+             embedding_model=$3
+         WHERE id=$1`,
+        [id, vector, EMBEDDING_MODEL]
+    );
+
+    return vector;
+}
+
+function normalizedWords(text: string) {
+    return new Set(
+        text.toLowerCase()
+            .replace(/usb[ -]?c|type[ -]?c/g, 'usbc')
+            .replace(/charging/g, 'charger')
+            .match(/[a-z0-9]+/g) || []
+    );
+}
+
+@Controller()
+class Api {
+@Get('health') async health(){await q('SELECT 1');await redis.ping();return {status:'ok'}}
+@Post('register') async register(@Body() b:any){const email=str(b.email,254).toLowerCase(),name=str(b.name,80),password=str(b.password,128);if(!/^\S+@\S+\.\S+$/.test(email)||password.length<10)fail('Valid email and password of at least 10 characters required');if(b.code!==process.env.COMMUNITY_JOIN_CODE)fail('Invalid community invitation',403);const salt=randomBytes(16).toString('hex');const hash=salt+':'+scryptSync(password,salt,64).toString('hex');const id=randomUUID();const rows=await q('INSERT INTO "User"(id,email,name,password,"communityId") VALUES($1,$2,$3,$4,$5) ON CONFLICT(email) DO NOTHING RETURNING id',[id,email,name,hash,'local']);if(!rows.length)fail('Email already registered',409);return {token:token(id)}}
+@Post('login') async login(@Body() b:any){const [u]=await q('SELECT * FROM "User" WHERE email=$1',[str(b.email,254).toLowerCase()]);if(!u)fail('Invalid credentials',401);const [salt,hash]=u.password.split(':');if(!timingSafeEqual(Buffer.from(hash,'hex'),scryptSync(str(b.password,128),salt,64)))fail('Invalid credentials',401);return {token:token(u.id)}}
+@Get('me') async me(@Headers('authorization') h:string){const u=await user(h);const [r]=await q('SELECT COALESCE(sum(points),0)::int AS points,count(*)::int AS events FROM reliability WHERE member=$1',[u.id]);return {...u,reliability:r}}
+@Post('parse') async parse(@Headers('authorization') h:string,@Body() b:any){await user(h);const description=str(b.description);try{const r=await fetch(process.env.AI_URL+'/parse',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({description}),signal:AbortSignal.timeout(12000)});if(r.ok){const x:any=await r.json();return {item:str(x.item,100),intent:x.intent==='BUY'?'BUY':'BORROW',hours:num(x.hours,1,720),budget:x.budget===null?null:num(x.budget),source:x.source}}}catch{}return {item:description.slice(0,100),intent:/buy|purchase|under ₹/i.test(description)?'BUY':'BORROW',hours:2,budget:null,source:'manual fallback'}}
+@Get('requests') async requests(@Headers('authorization') h:string){const u=await user(h);return q('SELECT r.id,r.community,r.owner,r.description,r.item,r.intent,r.budget,r.hours,r.status,r.created_at,u.name AS owner_name FROM requests r JOIN "User" u ON u.id=r.owner WHERE community=$1 ORDER BY created_at DESC LIMIT 100',[u.community])}
+@Post('requests') async create(@Headers('authorization') h:string,@Body() b:any){const u=await user(h);if(!['BORROW','BUY'].includes(b.intent))fail('Invalid intent');const id=randomUUID();await q('INSERT INTO requests(id,community,owner,description,item,intent,budget,hours) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[id,u.community,u.id,str(b.description),str(b.item,100),b.intent,b.budget==null?null:num(b.budget),num(b.hours,1,720)]);await signal();return {id}}
+@Get('requests/:id/offers') async offers(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);return q('SELECT o.*,p.name AS provider_name FROM offers o JOIN requests r ON r.id=o.request_id JOIN "User" p ON p.id=o.provider WHERE r.id=$1 AND r.community=$2 AND (r.owner=$3 OR o.provider=$3)',[id,u.community,u.id])}
+@Post('requests/:id/offers') async offer(@Headers('authorization') h:string,@Param('id') id:string,@Body() b:any){const u=await user(h);await tx(async c=>{const [r]=await q('SELECT * FROM requests WHERE id=$1 AND community=$2 FOR UPDATE',[id,u.community],c);if(!r||r.owner===u.id||r.status!=='OPEN')fail('Request unavailable',409);const rows=await q('INSERT INTO offers(id,request_id,provider,note,price) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id',[randomUUID(),id,u.id,str(b.note),num(b.price)],c);if(!rows.length)fail('Already offered',409);await notify(c,r.owner,'New offer for '+r.item)});await signal();return {ok:true}}
+@Post('offers/:id/accept') async accept(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);const eid=randomUUID();await tx(async c=>{const [r]=await q('SELECT r.*,o.provider,o.price,o.status AS offer_status FROM requests r JOIN offers o ON o.request_id=r.id WHERE o.id=$1 AND r.owner=$2 AND r.community=$3 FOR UPDATE OF r',[id,u.id,u.community],c);if(!r||r.status!=='OPEN'||r.offer_status!=='OPEN')fail('Offer unavailable',409);
+const reserved=await q(`
+    SELECT id FROM availability_reservations
+    WHERE request_id=$1
+    AND status IN ('PENDING','CONFIRMED','ACTIVE')
+`,[r.id],c);
+if(reserved.length)
+    fail('Resolve existing reservation first',409);
+await q('INSERT INTO exchanges(id,request_id,borrower,provider,intent,price,hours) VALUES($1,$2,$3,$4,$5,$6,$7)',[eid,r.id,u.id,r.provider,r.intent,r.price,r.hours],c);
+
+await q(`
+    INSERT INTO exchange_events(
+        id,exchange_id,actor_id,
+        event_type,new_status,details
+    )
+    VALUES(
+        $1,$2,$3,
+        'EXCHANGE_ACCEPTED',
+        'ACCEPTED',$4::jsonb
+    )
+`,[
+    randomUUID(),eid,u.id,
+    JSON.stringify({
+        source:'OFFER',
+        offer_id:id
+    })
+],c);
+
+await q("UPDATE requests SET status='MATCHED' WHERE id=$1",[r.id],c);await q("UPDATE offers SET status=CASE WHEN id=$1 THEN 'ACCEPTED' ELSE 'REJECTED' END WHERE request_id=$2",[id,r.id],c);await notify(c,r.provider,'Your offer was accepted')});await signal();return {id:eid}}
+@Get('exchanges') async exchanges(@Headers('authorization') h:string){const u=await user(h);return q('SELECT e.*,r.item FROM exchanges e JOIN requests r ON r.id=e.request_id WHERE (borrower=$1 OR provider=$1) AND r.community=$2 ORDER BY e.created_at DESC',[u.id,u.community])}
+@Post('exchanges/:id/advance') async advance(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);await tx(async c=>{const [e]=await q('SELECT e.* FROM exchanges e JOIN requests r ON r.id=e.request_id WHERE e.id=$1 AND r.community=$2 AND (borrower=$3 OR provider=$3) FOR UPDATE OF e',[id,u.community,u.id],c);if(!e)fail('Not found',404);let next='';if(e.status==='ACCEPTED'&&u.id===e.provider)next='HANDOVER_PENDING';if(e.status==='HANDOVER_PENDING'&&u.id===e.borrower)next=e.intent==='BUY'?'COMPLETED':'BORROWED';if(['BORROWED','DUE_SOON','OVERDUE'].includes(e.status)&&u.id===e.borrower)next='RETURNED';if(e.status==='RETURNED'&&u.id===e.provider)next='COMPLETED';if(!next)fail('Invalid transition or actor',409);
+
+if(
+    e.status==='ACCEPTED'
+    && Date.now() >=
+       new Date(e.created_at).getTime()+3600000
+){
+    fail('Handover deadline exceeded',409);
+}
+
+
+
+if(next==='BORROWED'){
+    const [activeDispute]=await q(`
+        SELECT id
+        FROM exchange_disputes
+        WHERE exchange_id=$1
+        AND status IN ('OPEN','UNDER_REVIEW')
+    `,[id],c);
+
+    if(activeDispute)
+        fail(
+            'Resolve the active dispute before confirming handover',
+            409
+        );
+
+    const [reservation]=await q(`
+        SELECT a.id,l.expires_at
+        FROM availability_reservations a
+        JOIN listings l ON l.id=a.listing_id
+        WHERE a.request_id=$1
+        AND a.status='CONFIRMED'
+        FOR UPDATE OF l,a
+    `,[e.request_id],c);
+
+    if(reservation){
+        const until=new Date(
+            Date.now()+e.hours*3600000
+        );
+
+        if(new Date(reservation.expires_at)<until)
+            fail('Provider must extend availability before handover',409);
+
+        await q(`
+            UPDATE availability_reservations
+            SET status='ACTIVE',
+                reserved_from=now(),
+                reserved_until=$2,
+                updated_at=now()
+            WHERE id=$1
+        `,[reservation.id,until],c);
+    }
+}
+
+if(next==='COMPLETED'){
+    const [activeDispute]=await q(`
+        SELECT id
+        FROM exchange_disputes
+        WHERE exchange_id=$1
+        AND status IN ('OPEN','UNDER_REVIEW')
+    `,[id],c);
+
+    if(activeDispute)
+        fail(
+            'Resolve the active dispute before completing this exchange',
+            409
+        );
+
+    await q(`
+        UPDATE availability_reservations
+        SET status='COMPLETED',updated_at=now()
+        WHERE request_id=$1 AND status='ACTIVE'
+    `,[e.request_id],c);
+}
+
+
+await q(`
+    UPDATE exchanges
+    SET status=$2,
+        updated_at=now(),
+        due_at=CASE
+            WHEN $2='BORROWED'
+            THEN now()+hours*interval '1 hour'
+            ELSE due_at
+        END,
+        original_due_at=CASE
+            WHEN $2='BORROWED'
+            THEN COALESCE(
+                original_due_at,
+                now()+hours*interval '1 hour'
+            )
+            ELSE original_due_at
+        END,
+        handover_at=CASE
+            WHEN $2='BORROWED'
+            OR ($2='COMPLETED' AND intent='BUY')
+            THEN COALESCE(handover_at,now())
+            ELSE handover_at
+        END,
+        returned_at=CASE
+            WHEN $2='RETURNED'
+            THEN now()
+            ELSE returned_at
+        END,
+        completed_at=CASE
+            WHEN $2='COMPLETED'
+            THEN now()
+            ELSE completed_at
+        END,
+        overdue_minutes=CASE
+            WHEN $2='BORROWED' THEN 0
+            WHEN $2='RETURNED' AND due_at IS NOT NULL
+            THEN GREATEST(
+                0,
+                FLOOR(
+                    EXTRACT(EPOCH FROM (now()-due_at))/60
+                )::integer
+            )
+            ELSE overdue_minutes
+        END,
+        overdue_since=CASE
+            WHEN $2='BORROWED' THEN NULL
+            WHEN $2='RETURNED'
+            THEN CASE
+                WHEN due_at<now() THEN due_at
+                ELSE NULL
+            END
+            ELSE overdue_since
+        END,
+        escalation_level=CASE
+            WHEN $2='BORROWED' THEN 0
+            WHEN $2='RETURNED' THEN CASE
+                WHEN due_at<=now()-interval '48 hours' THEN 4
+                WHEN due_at<=now()-interval '24 hours' THEN 3
+                WHEN due_at<=now()-interval '6 hours' THEN 2
+                WHEN due_at<=now()-interval '1 hour' THEN 1
+                ELSE 0
+            END
+            ELSE escalation_level
+        END
+    WHERE id=$1
+`,[id,next],c);
+
+await q(`
+    INSERT INTO exchange_events(
+        id,exchange_id,actor_id,
+        event_type,previous_status,new_status
+    )
+    VALUES($1,$2,$3,'STATUS_CHANGED',$4,$5)
+`,[randomUUID(),id,u.id,e.status,next],c);
+
+if(['RETURNED','COMPLETED'].includes(next)){
+    const cancelled=await q(`
+        UPDATE exchange_extensions
+        SET status='CANCELLED',
+            updated_at=now()
+        WHERE exchange_id=$1
+        AND status='PENDING'
+        RETURNING id
+    `,[id],c);
+
+    for(const x of cancelled){
+        await q(`
+            INSERT INTO exchange_events(
+                id,exchange_id,actor_id,
+                event_type,details
+            )
+            VALUES(
+                $1,$2,$3,
+                'EXTENSION_CANCELLED',$4::jsonb
+            )
+        `,[
+            randomUUID(),id,u.id,
+            JSON.stringify({
+                extension_id:x.id,
+                reason:'Resource returned'
+            })
+        ],c);
+    }
+}
+if(next==='COMPLETED'){await q("UPDATE requests SET status='COMPLETED' WHERE id=$1",[e.request_id],c);if(e.intent==='BORROW'){const late=new Date(e.returned_at)>new Date(e.due_at);await q('INSERT INTO reliability VALUES($1,$2,$3,$4,$5)',[randomUUID(),id,e.borrower,late?-2:5,late?'Late return':'On-time return'],c)}}await notify(c,u.id===e.borrower?e.provider:e.borrower,'Exchange updated: '+next)});await signal();return {ok:true}}
+
+
+
+@Post('exchanges/:id/cancel')
+async cancelExchange(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    const u=await user(h);
+    const reason=str(b.reason,500);
+
+    await tx(async c=>{
+        const [e]=await q(`
+            SELECT e.*
+            FROM exchanges e
+            JOIN requests r ON r.id=e.request_id
+            WHERE e.id=$1
+            AND r.community=$2
+            AND (e.borrower=$3 OR e.provider=$3)
+            FOR UPDATE OF e
+        `,[id,u.community,u.id],c);
+
+        if(!e)
+            fail('Exchange not found',404);
+
+        if(e.status!=='ACCEPTED')
+            fail('Cancellation is only allowed before handover starts',409);
+
+        await q(`
+            UPDATE exchanges
+            SET status='CANCELLED',
+                cancelled_at=now(),
+                cancellation_reason=$2,
+                updated_at=now()
+            WHERE id=$1
+        `,[id,reason],c);
+
+        await q(`
+            UPDATE availability_reservations
+            SET status='CANCELLED',
+                updated_at=now()
+            WHERE request_id=$1
+            AND status IN ('PENDING','CONFIRMED')
+        `,[e.request_id],c);
+
+        await q(`
+            UPDATE requests
+            SET status='CANCELLED'
+            WHERE id=$1
+        `,[e.request_id],c);
+
+        await q(`
+            UPDATE exchange_extensions
+            SET status='CANCELLED',
+                updated_at=now()
+            WHERE exchange_id=$1
+            AND status='PENDING'
+        `,[id],c);
+
+        await q(`
+            INSERT INTO exchange_events(
+                id,exchange_id,actor_id,
+                event_type,previous_status,
+                new_status,details
+            )
+            VALUES(
+                $1,$2,$3,
+                'EXCHANGE_CANCELLED',
+                $4,'CANCELLED',$5::jsonb
+            )
+        `,[
+            randomUUID(),id,u.id,e.status,
+            JSON.stringify({reason})
+        ],c);
+
+        await notify(
+            c,
+            u.id===e.borrower?e.provider:e.borrower,
+            'Exchange cancelled: '+reason
+        );
+    });
+
+    await signal();
+
+    return {
+        ok:true,
+        status:'CANCELLED'
+    };
+}
+
+
+
+@Post('exchanges/:id/disputes')
+async raiseDispute(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+){
+    const u=await user(h);
+
+    const category=str(b.category,40);
+    const description=str(b.description,2000);
+
+    const categories=[
+        'DAMAGED_ITEM',
+        'NOT_RETURNED',
+        'HANDOVER_ISSUE',
+        'PAYMENT_ISSUE',
+        'ITEM_MISMATCH',
+        'OTHER'
+    ];
+
+    if(!categories.includes(category))
+        fail('Invalid dispute category',400);
+
+    if(description.length<10)
+        fail('Describe the issue in at least 10 characters',400);
+
+    const disputeId=randomUUID();
+
+    await tx(async c=>{
+        const [e]=await q(`
+            SELECT e.*,r.item
+            FROM exchanges e
+            JOIN requests r ON r.id=e.request_id
+            WHERE e.id=$1
+            AND r.community=$2
+            AND (
+                e.borrower=$3 OR e.provider=$3
+            )
+            FOR UPDATE OF e
+        `,[id,u.community,u.id],c);
+
+        if(!e)
+            fail('Exchange not found',404);
+
+        const allowed=[
+            'HANDOVER_PENDING',
+            'BORROWED',
+            'DUE_SOON',
+            'OVERDUE',
+            'RETURNED',
+            'COMPLETED'
+        ];
+
+        if(!allowed.includes(e.status))
+            fail(
+                'Dispute not allowed for this exchange status',
+                409
+            );
+
+        if(e.status==='COMPLETED'){
+            if(!e.completed_at ||
+               Date.now()-
+               new Date(e.completed_at).getTime()
+               >7*24*3600000){
+                fail('Dispute reporting window expired',409);
+            }
+        }
+
+        if(category==='NOT_RETURNED'){
+            if(e.intent!=='BORROW' ||
+               u.id!==e.provider ||
+               !['BORROWED','DUE_SOON','OVERDUE']
+                   .includes(e.status) ||
+               !e.due_at ||
+               new Date(e.due_at).getTime()>Date.now()){
+                fail(
+                    'Non-return disputes require an overdue borrowing and its provider',
+                    409
+                );
+            }
+        }
+
+        if(category==='DAMAGED_ITEM' &&
+           ![
+               'BORROWED','DUE_SOON',
+               'OVERDUE','RETURNED','COMPLETED'
+           ].includes(e.status)){
+            fail(
+                'Damage dispute requires a received resource',
+                409
+            );
+        }
+
+        const [active]=await q(`
+            SELECT id
+            FROM exchange_disputes
+            WHERE exchange_id=$1
+            AND status IN (
+                'OPEN','UNDER_REVIEW'
+            )
+        `,[id],c);
+
+        if(active)
+            fail('An active dispute already exists',409);
+
+        await q(`
+            INSERT INTO exchange_disputes(
+                id,exchange_id,raised_by,
+                category,description,status
+            )
+            VALUES(
+                $1,$2,$3,$4,$5,'OPEN'
+            )
+        `,[
+            disputeId,id,u.id,
+            category,description
+        ],c);
+
+        await q(`
+            INSERT INTO exchange_events(
+                id,exchange_id,actor_id,
+                event_type,details
+            )
+            VALUES(
+                $1,$2,$3,
+                'DISPUTE_OPENED',$4::jsonb
+            )
+        `,[
+            randomUUID(),id,u.id,
+            JSON.stringify({
+                dispute_id:disputeId,
+                category,
+                dispute_status:'OPEN'
+            })
+        ],c);
+
+        await notify(
+            c,u.id,
+            'Dispute submitted for '+e.item
+        );
+
+        await notify(
+            c,
+            u.id===e.borrower
+                ?e.provider
+                :e.borrower,
+            'A dispute has been opened for '+e.item
+        );
+    });
+
+    await signal();
+
+    return {
+        id:disputeId,
+        exchange_id:id,
+        category,
+        status:'OPEN'
+    };
+}
+
+
+@Get('exchanges/:id/disputes')
+async exchangeDisputes(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+){
+    const u=await user(h);
+
+    const [e]=await q(`
+        SELECT e.id
+        FROM exchanges e
+        JOIN requests r ON r.id=e.request_id
+        WHERE e.id=$1
+        AND r.community=$2
+        AND (
+            e.borrower=$3 OR e.provider=$3
+        )
+    `,[id,u.community,u.id]);
+
+    if(!e)
+        fail('Exchange not found',404);
+
+    return q(`
+        SELECT
+            d.*,
+            raised.name AS raised_by_name,
+            resolver.name AS resolved_by_name
+        FROM exchange_disputes d
+        JOIN "User" raised
+            ON raised.id=d.raised_by
+        LEFT JOIN "User" resolver
+            ON resolver.id=d.resolved_by
+        WHERE d.exchange_id=$1
+        ORDER BY d.created_at DESC,d.id DESC
+    `,[id]);
+}
+
+
+@Get('disputes/mine')
+async myDisputes(
+    @Headers('authorization') h:string
+){
+    const u=await user(h);
+
+    return q(`
+        SELECT
+            d.*,
+            r.item,
+            e.intent,
+            e.status AS exchange_status,
+            e.borrower,
+            e.provider,
+            raised.name AS raised_by_name,
+            resolver.name AS resolved_by_name
+        FROM exchange_disputes d
+        JOIN exchanges e
+            ON e.id=d.exchange_id
+        JOIN requests r
+            ON r.id=e.request_id
+        JOIN "User" raised
+            ON raised.id=d.raised_by
+        LEFT JOIN "User" resolver
+            ON resolver.id=d.resolved_by
+        WHERE r.community=$1
+        AND (
+            e.borrower=$2 OR e.provider=$2
+        )
+        ORDER BY d.created_at DESC,d.id DESC
+        LIMIT 100
+    `,[u.community,u.id]);
+}
+
+
+@Get('admin/disputes')
+async adminDisputes(
+    @Headers('authorization') h:string
+){
+    const u=await disputeAdmin(h);
+
+    return q(`
+        SELECT
+            d.*,
+            r.item,
+            e.intent,
+            e.status AS exchange_status,
+            e.due_at,
+            e.overdue_minutes,
+            e.escalation_level,
+            e.borrower,
+            e.provider,
+            borrower.name AS borrower_name,
+            provider.name AS provider_name,
+            raised.name AS raised_by_name,
+            resolver.name AS resolved_by_name
+        FROM exchange_disputes d
+        JOIN exchanges e
+            ON e.id=d.exchange_id
+        JOIN requests r
+            ON r.id=e.request_id
+        JOIN "User" borrower
+            ON borrower.id=e.borrower
+        JOIN "User" provider
+            ON provider.id=e.provider
+        JOIN "User" raised
+            ON raised.id=d.raised_by
+        LEFT JOIN "User" resolver
+            ON resolver.id=d.resolved_by
+        WHERE r.community=$1
+        ORDER BY
+            CASE d.status
+                WHEN 'OPEN' THEN 0
+                WHEN 'UNDER_REVIEW' THEN 1
+                ELSE 2
+            END,
+            d.created_at DESC,
+            d.id DESC
+        LIMIT 200
+    `,[u.community]);
+}
+
+
+@Post('disputes/:id/review')
+async reviewDispute(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+){
+    return changeDisputeStatus(
+        h,id,'REVIEW',{}
+    );
+}
+
+
+@Post('disputes/:id/resolve')
+async resolveDispute(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+){
+    return changeDisputeStatus(
+        h,id,'RESOLVE',b
+    );
+}
+
+
+@Post('disputes/:id/dismiss')
+async dismissDispute(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+){
+    return changeDisputeStatus(
+        h,id,'DISMISS',b
+    );
+}
+
+
+@Post('disputes/:id/recover')
+async recoverDisputedExchange(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+){
+    const u=await disputeAdmin(h);
+
+    if(b.action!=='CANCEL_FAILED_HANDOVER')
+        fail('Invalid recovery action',400);
+
+    if(b.confirm_no_transfer!==true)
+        fail(
+            'Confirm that no resource was transferred',
+            400
+        );
+
+    const resolution=str(b.resolution,2000);
+
+    if(resolution.length<10)
+        fail(
+            'Recovery explanation must contain at least 10 characters',
+            400
+        );
+
+    await tx(async c=>{
+
+        const [ref]=await q(`
+            SELECT d.exchange_id
+            FROM exchange_disputes d
+            JOIN exchanges e
+                ON e.id=d.exchange_id
+            JOIN requests r
+                ON r.id=e.request_id
+            WHERE d.id=$1
+            AND r.community=$2
+        `,[id,u.community],c);
+
+        if(!ref)
+            fail('Dispute not found',404);
+
+        const [e]=await q(`
+            SELECT e.*,r.item
+            FROM exchanges e
+            JOIN requests r
+                ON r.id=e.request_id
+            WHERE e.id=$1
+            AND r.community=$2
+            FOR UPDATE OF e
+        `,[ref.exchange_id,u.community],c);
+
+        if(!e)
+            fail('Exchange not found',404);
+
+        if(u.id===e.borrower || u.id===e.provider)
+            fail(
+                'Administrators cannot recover their own exchanges',
+                403
+            );
+
+        const [d]=await q(`
+            SELECT *
+            FROM exchange_disputes
+            WHERE id=$1
+            AND exchange_id=$2
+            FOR UPDATE
+        `,[id,e.id],c);
+
+        if(!d)
+            fail('Dispute not found',404);
+
+        if(d.status!=='UNDER_REVIEW')
+            fail(
+                'Dispute must be under review',
+                409
+            );
+
+        if(e.status!=='HANDOVER_PENDING' ||
+           e.handover_at!==null)
+            fail(
+                'Recovery is restricted to unconfirmed handovers',
+                409
+            );
+
+        const [activeReservation]=await q(`
+            SELECT id
+            FROM availability_reservations
+            WHERE request_id=$1
+            AND status='ACTIVE'
+        `,[e.request_id],c);
+
+        if(activeReservation)
+            fail(
+                'Resource possession must be resolved before cancellation',
+                409
+            );
+
+        await q(`
+            UPDATE exchanges
+            SET status='CANCELLED',
+                cancelled_at=now(),
+                cancellation_reason=$2,
+                updated_at=now()
+            WHERE id=$1
+        `,[e.id,resolution],c);
+
+        await q(`
+            UPDATE availability_reservations
+            SET status='CANCELLED',
+                updated_at=now()
+            WHERE request_id=$1
+            AND status IN ('PENDING','CONFIRMED')
+        `,[e.request_id],c);
+
+        await q(`
+            UPDATE requests
+            SET status='CANCELLED'
+            WHERE id=$1
+        `,[e.request_id],c);
+
+        await q(`
+            UPDATE exchange_extensions
+            SET status='CANCELLED',
+                updated_at=now()
+            WHERE exchange_id=$1
+            AND status='PENDING'
+        `,[e.id],c);
+
+        await q(`
+            UPDATE exchange_disputes
+            SET status='RESOLVED',
+                resolution=$2,
+                resolved_by=$3,
+                resolved_at=now(),
+                updated_at=now()
+            WHERE id=$1
+        `,[id,resolution,u.id],c);
+
+        await q(`
+            INSERT INTO exchange_events(
+                id,exchange_id,actor_id,
+                event_type,previous_status,
+                new_status,details
+            )
+            VALUES(
+                $1,$2,$3,
+                'DISPUTED_HANDOVER_CANCELLED',
+                $4,'CANCELLED',$5::jsonb
+            )
+        `,[
+            randomUUID(),
+            e.id,
+            u.id,
+            e.status,
+            JSON.stringify({
+                dispute_id:id,
+                action:'CANCEL_FAILED_HANDOVER',
+                confirmed_no_transfer:true,
+                resolution
+            })
+        ],c);
+
+        await q(`
+            INSERT INTO exchange_events(
+                id,exchange_id,actor_id,
+                event_type,details
+            )
+            VALUES(
+                $1,$2,$3,
+                'DISPUTE_RESOLVED',$4::jsonb
+            )
+        `,[
+            randomUUID(),
+            e.id,
+            u.id,
+            JSON.stringify({
+                dispute_id:id,
+                previous_dispute_status:d.status,
+                new_dispute_status:'RESOLVED',
+                resolution
+            })
+        ],c);
+
+        const message=
+            'Administrator resolved the disputed handover for '+
+            e.item+
+            '. Exchange cancelled.';
+
+        await notify(c,e.borrower,message);
+        await notify(c,e.provider,message);
+    });
+
+    await signal();
+
+    return {
+        ok:true,
+        dispute_id:id,
+        dispute_status:'RESOLVED',
+        exchange_status:'CANCELLED'
+    };
+}
+
+
+@Get('exchanges/:id/timeline')
+async exchangeTimeline(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Query('page') page:string,
+    @Query('limit') limit:string
+){
+    return buildExchangeTimeline(
+        h,id,false,page,limit
+    );
+}
+
+
+@Get('admin/exchanges/:id/timeline')
+async adminExchangeTimeline(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Query('page') page:string,
+    @Query('limit') limit:string
+){
+    return buildExchangeTimeline(
+        h,id,true,page,limit
+    );
+}
+
+@Get('exchanges/:id/reminders')
+async exchangeReminders(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+){
+    const u=await user(h);
+
+    const [e]=await q(`
+        SELECT
+            e.id,
+            e.status,
+            e.due_at,
+            e.overdue_since,
+            e.overdue_minutes,
+            e.escalation_level,
+            e.last_reminder_at,
+            CASE
+                WHEN e.status IN (
+                    'BORROWED','DUE_SOON','OVERDUE'
+                )
+                AND e.due_at IS NOT NULL
+                THEN GREATEST(
+                    0,
+                    FLOOR(
+                        EXTRACT(
+                            EPOCH FROM (now()-e.due_at)
+                        )/60
+                    )::integer
+                )
+                ELSE e.overdue_minutes
+            END AS current_overdue_minutes
+        FROM exchanges e
+        JOIN requests r ON r.id=e.request_id
+        WHERE e.id=$1
+        AND r.community=$2
+        AND (
+            e.borrower=$3 OR e.provider=$3
+        )
+    `,[id,u.community,u.id]);
+
+    if(!e)
+        fail('Exchange not found',404);
+
+    const reminders=await q(`
+        SELECT
+            id,
+            reminder_type,
+            deadline_at,
+            escalation_level,
+            created_at
+        FROM exchange_reminders
+        WHERE exchange_id=$1
+        AND recipient=$2
+        ORDER BY created_at DESC,id DESC
+        LIMIT 100
+    `,[id,u.id]);
+
+    return {
+        exchange_id:e.id,
+        status:e.status,
+        due_at:e.due_at,
+        overdue_since:e.overdue_since,
+        overdue_minutes:e.current_overdue_minutes,
+        escalation_level:e.escalation_level,
+        last_reminder_at:e.last_reminder_at,
+        reminders
+    };
+}
+
+@Get('exchanges/:id/extensions')
+async exchangeExtensions(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+) {
+    const u=await user(h);
+
+    const [e]=await q(`
+        SELECT e.id
+        FROM exchanges e
+        JOIN requests r ON r.id=e.request_id
+        WHERE e.id=$1 AND r.community=$2
+        AND (e.borrower=$3 OR e.provider=$3)
+    `,[id,u.community,u.id]);
+
+    if(!e)fail('Exchange not found',404);
+
+    return q(`
+        SELECT *
+        FROM exchange_extensions
+        WHERE exchange_id=$1
+        ORDER BY created_at DESC
+    `,[id]);
+}
+
+@Post('exchanges/:id/extensions')
+async requestExtension(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    const u=await user(h);
+    const hours=num(b.additional_hours,1,168);
+    const reason=str(b.reason,500);
+    const extensionId=randomUUID();
+
+    await tx(async c=>{
+        const [e]=await q(`
+            SELECT e.*
+            FROM exchanges e
+            JOIN requests r ON r.id=e.request_id
+            WHERE e.id=$1 AND r.community=$2
+            AND e.borrower=$3
+            FOR UPDATE OF e
+        `,[id,u.community,u.id],c);
+
+        if(!e)fail('Exchange not found',404);
+
+        const [activeDispute]=await q(`
+            SELECT id
+            FROM exchange_disputes
+            WHERE exchange_id=$1
+            AND status IN ('OPEN','UNDER_REVIEW')
+        `,[id],c);
+
+        if(activeDispute)
+            fail(
+                'Extensions are blocked during an active dispute',
+                409
+            );
+
+
+        if(e.intent!=='BORROW' ||
+           !['BORROWED','DUE_SOON','OVERDUE']
+            .includes(e.status) || !e.due_at)
+            fail('Exchange cannot be extended',409);
+
+        const pending=await q(`
+            SELECT id FROM exchange_extensions
+            WHERE exchange_id=$1
+            AND status='PENDING'
+        `,[id],c);
+
+        if(pending.length)
+            fail('Extension already pending',409);
+
+        const proposed=new Date(
+            new Date(e.due_at).getTime()
+            +hours*3600000
+        );
+
+        if(proposed.getTime()<=Date.now())
+            fail('Proposed deadline must be in future',409);
+
+        await q(`
+            INSERT INTO exchange_extensions(
+                id,exchange_id,requested_by,
+                additional_hours,reason,
+                previous_due_at,proposed_due_at
+            )
+            VALUES($1,$2,$3,$4,$5,$6,$7)
+        `,[
+            extensionId,id,u.id,hours,
+            reason,e.due_at,proposed
+        ],c);
+
+        await q(`
+            INSERT INTO exchange_events(
+                id,exchange_id,actor_id,
+                event_type,details
+            )
+            VALUES($1,$2,$3,'EXTENSION_REQUESTED',$4::jsonb)
+        `,[
+            randomUUID(),id,u.id,
+            JSON.stringify({
+                extension_id:extensionId,
+                additional_hours:hours,
+                proposed_due_at:proposed
+            })
+        ],c);
+
+        await notify(
+            c,e.provider,
+            'Borrower requested '+hours+
+            ' additional borrowing hours'
+        );
+    });
+
+    await signal();
+
+    return {
+        id:extensionId,
+        status:'PENDING'
+    };
+}
+
+@Post('extensions/:id/decide')
+async decideExtension(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    const u=await user(h);
+
+    if(!['APPROVED','REJECTED'].includes(b.decision))
+        fail('Invalid extension decision');
+
+    const decision=b.decision;
+    const note=b.note?str(b.note,500):null;
+
+    await tx(async c=>{
+        const [ref]=await q(`
+            SELECT x.exchange_id
+            FROM exchange_extensions x
+            JOIN exchanges e ON e.id=x.exchange_id
+            JOIN requests r ON r.id=e.request_id
+            WHERE x.id=$1 AND e.provider=$2
+            AND r.community=$3
+        `,[id,u.id,u.community],c);
+
+        if(!ref)fail('Extension not found',404);
+
+        const [e]=await q(`
+            SELECT * FROM exchanges
+            WHERE id=$1 FOR UPDATE
+        `,[ref.exchange_id],c);
+
+        const [x]=await q(`
+            SELECT * FROM exchange_extensions
+            WHERE id=$1 FOR UPDATE
+        `,[id],c);
+
+        if(x.status!=='PENDING')
+            fail('Extension already decided',409);
+
+        if(new Date(x.proposed_due_at).getTime()<=Date.now())
+            fail('Extension request has expired',409);
+
+        if(!['BORROWED','DUE_SOON','OVERDUE']
+            .includes(e.status))
+            fail('Exchange no longer active',409);
+
+        let next=e.status;
+
+        if(decision==='APPROVED'){
+            const [activeDispute]=await q(`
+                SELECT id
+                FROM exchange_disputes
+                WHERE exchange_id=$1
+                AND status IN ('OPEN','UNDER_REVIEW')
+            `,[e.id],c);
+
+            if(activeDispute)
+                fail(
+                    'Extension approval blocked during an active dispute',
+                    409
+                );
+
+            const due=new Date(x.proposed_due_at);
+
+            if(due.getTime()<=Date.now())
+                fail('Proposed deadline has passed',409);
+
+            if(new Date(e.due_at).getTime()!==
+               new Date(x.previous_due_at).getTime())
+                fail('Borrowing deadline has changed',409);
+
+            const [a]=await q(`
+                SELECT a.id,l.expires_at
+                FROM availability_reservations a
+                JOIN listings l ON l.id=a.listing_id
+                WHERE a.request_id=$1
+                AND a.status='ACTIVE'
+                FOR UPDATE OF l,a
+            `,[e.request_id],c);
+
+            if(a){
+                if(!a.expires_at ||
+                   new Date(a.expires_at)<due)
+                    fail(
+                        'Extend resource availability first',
+                        409
+                    );
+
+                await q(`
+                    UPDATE availability_reservations
+                    SET reserved_until=$2,
+                        updated_at=now()
+                    WHERE id=$1
+                `,[a.id,due],c);
+            }
+
+            next=due.getTime()<=Date.now()+1800000
+                ?'DUE_SOON'
+                :'BORROWED';
+
+            await q(`
+                UPDATE exchanges
+                SET original_due_at=COALESCE(
+                        original_due_at,due_at
+                    ),
+                    due_at=$2,
+                    status=$3,
+                    overdue_since=NULL,
+                    overdue_minutes=0,
+                    escalation_level=0,
+                    last_reminder_at=NULL,
+                    updated_at=now()
+                WHERE id=$1
+            `,[e.id,due,next],c);
+        }
+
+        await q(`
+            UPDATE exchange_extensions
+            SET status=$2,
+                decided_by=$3,
+                decision_note=$4,
+                decided_at=now(),
+                updated_at=now()
+            WHERE id=$1
+        `,[id,decision,u.id,note],c);
+
+        await q(`
+            INSERT INTO exchange_events(
+                id,exchange_id,actor_id,
+                event_type,previous_status,
+                new_status,details
+            )
+            VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)
+        `,[
+            randomUUID(),e.id,u.id,
+            'EXTENSION_'+decision,
+            e.status,next,
+            JSON.stringify({
+                extension_id:id,
+                additional_hours:x.additional_hours,
+                proposed_due_at:x.proposed_due_at
+            })
+        ],c);
+
+        await notify(
+            c,e.borrower,
+            'Borrowing extension '+decision.toLowerCase()
+        );
+    });
+
+    await signal();
+
+    return {
+        ok:true,
+        status:decision
+    };
+}
+
+@Post('extensions/:id/cancel')
+async cancelExtension(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+) {
+    const u=await user(h);
+
+    await tx(async c=>{
+        const [ref]=await q(`
+            SELECT x.exchange_id
+            FROM exchange_extensions x
+            JOIN exchanges e ON e.id=x.exchange_id
+            JOIN requests r ON r.id=e.request_id
+            WHERE x.id=$1 AND x.requested_by=$2
+            AND r.community=$3
+        `,[id,u.id,u.community],c);
+
+        if(!ref)fail('Extension not found',404);
+
+        const [e]=await q(`
+            SELECT * FROM exchanges
+            WHERE id=$1 FOR UPDATE
+        `,[ref.exchange_id],c);
+
+        const rows=await q(`
+            UPDATE exchange_extensions
+            SET status='CANCELLED',
+                updated_at=now()
+            WHERE id=$1 AND status='PENDING'
+            RETURNING id
+        `,[id],c);
+
+        if(!rows.length)
+            fail('Extension cannot be cancelled',409);
+
+        await q(`
+            INSERT INTO exchange_events(
+                id,exchange_id,actor_id,
+                event_type,details
+            )
+            VALUES($1,$2,$3,'EXTENSION_CANCELLED',$4::jsonb)
+        `,[
+            randomUUID(),e.id,u.id,
+            JSON.stringify({extension_id:id})
+        ],c);
+
+        await notify(
+            c,e.provider,
+            'Borrower cancelled extension request'
+        );
+    });
+
+    await signal();
+    return {ok:true};
+}
+
+@Get('listings')
+async listings(@Headers('authorization') h:string) {
+    const u = await user(h);
+
+    return q(`
+        SELECT
+               l.category,
+               l.item_condition,
+               l.negotiable,
+               l.currency,
+               l.revision,
+               l.updated_at,
+               l.id,l.community,l.owner,l.item,
+               l.description,l.price,l.kind,
+               l.available_from,l.expires_at,
+               l.status,l.created_at,
+               u.name AS owner_name
+        FROM listings l
+        JOIN "User" u ON u.id=l.owner
+        WHERE l.community=$1
+          AND l.status='OPEN'
+          AND (l.expires_at IS NULL OR l.expires_at>now())
+          AND (
+              l.kind<>'AVAILABLE'
+              OR l.available_from<=now()
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM availability_reservations a
+              WHERE a.listing_id=l.id
+              AND a.status IN ('PENDING','CONFIRMED','ACTIVE')
+          )
+        ORDER BY l.created_at DESC
+        LIMIT 100
+    `,[u.community]);
+}
+
+@Post('listings')
+async listing(
+    @Headers('authorization') h:string,
+    @Body() b:any
+) {
+    const u = await user(h);
+
+    if (!b || typeof b !== 'object' || Array.isArray(b))
+        fail('Invalid listing payload');
+
+    const kinds = ['SALE','AVAILABLE','WANTED'];
+
+    const categories = [
+        'ELECTRONICS',
+        'BOOKS_STUDY',
+        'FURNITURE',
+        'CLOTHING',
+        'SPORTS',
+        'STATIONERY',
+        'KITCHEN',
+        'TOOLS',
+        'PERSONAL_CARE',
+        'ACCESSORIES',
+        'OTHER'
+    ];
+
+    const conditions = [
+        'NEW',
+        'LIKE_NEW',
+        'GOOD',
+        'FAIR',
+        'POOR',
+        'UNSPECIFIED'
+    ];
+
+    if (!kinds.includes(b.kind))
+        fail('Invalid listing kind');
+
+    const category = b.category === undefined
+        ? 'OTHER'
+        : b.category;
+
+    const condition = b.item_condition === undefined
+        ? 'UNSPECIFIED'
+        : b.item_condition;
+
+    const negotiable = b.negotiable === undefined
+        ? false
+        : b.negotiable;
+
+    const currency = b.currency === undefined
+        ? 'INR'
+        : b.currency;
+
+    if (!categories.includes(category))
+        fail('Invalid marketplace category');
+
+    if (!conditions.includes(condition))
+        fail('Invalid item condition');
+
+    if (typeof negotiable !== 'boolean')
+        fail('Negotiable must be a boolean');
+
+    if (currency !== 'INR')
+        fail('Only INR currency is supported');
+
+    if (typeof b.item !== 'string' ||
+        !b.item.trim() ||
+        b.item.trim().length > 100)
+        fail('Item must contain 1 to 100 characters');
+
+    if (typeof b.description !== 'string' ||
+        !b.description.trim() ||
+        b.description.trim().length > 500)
+        fail('Description must contain 1 to 500 characters');
+
+    if (typeof b.price !== 'number' ||
+        !Number.isInteger(b.price) ||
+        b.price < 0 ||
+        b.price > 10000000)
+        fail('Price must be an integer between 0 and 10000000');
+
+    if (b.kind === 'AVAILABLE' && negotiable)
+        fail('Negotiation is supported only for marketplace listings');
+
+    if (b.kind === 'WANTED' && condition !== 'UNSPECIFIED')
+        fail('Wanted listings must use UNSPECIFIED condition');
+
+    const protectedFields = [
+        'id',
+        'owner',
+        'community',
+        'status',
+        'revision',
+        'embedding',
+        'embedding_model',
+        'sold_at',
+        'archived_at',
+        'cancelled_at',
+        'expired_at',
+        'created_at',
+        'updated_at',
+        'expires_at'
+    ];
+
+    if (protectedFields.some(
+        field => Object.prototype.hasOwnProperty.call(b,field)
+    ))
+        fail('Server-controlled listing fields cannot be supplied');
+
+    const id = randomUUID();
+
+    let from:Date|null = null;
+    let until:Date|null = null;
+
+    if (b.kind === 'AVAILABLE') {
+        if (b.available_from !== undefined &&
+            b.available_from !== null &&
+            typeof b.available_from !== 'string')
+            fail('Invalid availability start');
+
+        from = b.available_from
+            ? new Date(b.available_from)
+            : new Date();
+
+        if (!Number.isFinite(from.getTime()))
+            fail('Invalid availability start');
+
+        if (from.getTime() < Date.now()-60000)
+            fail('Availability cannot start in the past');
+
+        if (from.getTime() > Date.now()+30*86400000)
+            fail('Availability must start within 30 days');
+
+        if (typeof b.hours !== 'number' ||
+            !Number.isInteger(b.hours) ||
+            b.hours < 1 ||
+            b.hours > 720)
+            fail('Availability hours must be between 1 and 720');
+
+        until = new Date(
+            from.getTime()+b.hours*3600000
+        );
+    } else if (b.available_from) {
+        fail('Availability start is only supported for AVAILABLE listings');
+    }
+
+    const [created] = await q(`
+        INSERT INTO listings(
+            id,community,owner,item,description,
+            price,kind,available_from,expires_at,
+            category,item_condition,negotiable,currency
+        )
+        VALUES(
+            $1,$2,$3,$4,$5,$6,$7,$8,$9,
+            $10,$11,$12,$13
+        )
+        RETURNING
+            id,community,owner,item,description,
+            price,kind,status,available_from,expires_at,
+            category,item_condition,negotiable,currency,
+            revision,created_at,updated_at
+    `,[
+        id,u.community,u.id,
+        b.item.trim(),
+        b.description.trim(),
+        b.price,b.kind,from,until,
+        category,condition,negotiable,currency
+    ]);
+
+    await signal();
+
+    return created;
+}
+
+@Get('marketplace/mine')
+async myMarketplace(
+    @Headers('authorization') h:string,
+    @Query('status') statusValue?:string,
+    @Query('kind') kindValue?:string,
+    @Query('page') pageValue?:string,
+    @Query('limit') limitValue?:string
+) {
+    const u = await user(h);
+
+    const status = statusValue ?? 'ALL';
+    const kind = kindValue ?? 'ALL';
+
+    const statuses = [
+        'ALL','OPEN','RESERVED','SOLD',
+        'CANCELLED','ARCHIVED','EXPIRED'
+    ];
+
+    if (!statuses.includes(status))
+        fail('Invalid marketplace status');
+
+    if (!['ALL','SALE','WANTED'].includes(kind))
+        fail('Invalid marketplace kind');
+
+    const page = pageValue === undefined
+        ? 1 : Number(pageValue);
+
+    const limit = limitValue === undefined
+        ? 20 : Number(limitValue);
+
+    if (!Number.isInteger(page) ||
+        page < 1 || page > 100000)
+        fail('Invalid page');
+
+    if (!Number.isInteger(limit) ||
+        limit < 1 || limit > 100)
+        fail('Invalid page limit');
+
+    const filters = `
+        WHERE l.owner=$1
+          AND l.community=$2
+          AND l.kind IN ('SALE','WANTED')
+          AND ($3='ALL' OR l.status=$3)
+          AND ($4='ALL' OR l.kind=$4)
+    `;
+
+    const args = [u.id,u.community,status,kind];
+
+    const [count] = await q(`
+        SELECT count(*)::int AS total
+        FROM listings l
+        ${filters}
+    `,args);
+
+    const listings = await q(`
+        SELECT
+            l.id,l.owner,l.community,l.item,
+            l.description,l.price,l.kind,l.status,
+            l.category,l.item_condition,
+            l.negotiable,l.currency,l.revision,
+            l.created_at,l.updated_at,
+            l.sold_at,l.cancelled_at,l.archived_at,
+            l.expired_at,
+            u.name AS owner_name
+        FROM listings l
+        JOIN "User" u ON u.id=l.owner
+        ${filters}
+        ORDER BY l.updated_at DESC,l.id ASC
+        LIMIT $5 OFFSET $6
+    `,[...args,limit,(page-1)*limit]);
+
+    const total = Number(count.total);
+
+    return {
+        listings,
+        pagination:{
+            page,
+            limit,
+            total,
+            total_pages:Math.ceil(total/limit),
+            has_more:page*limit<total
+        },
+        filters:{status,kind}
+    };
+}
+
+@Get('marketplace/mine/summary')
+async marketplaceSummary(
+    @Headers('authorization') h:string
+) {
+    const u = await user(h);
+
+    const [summary] = await q(`
+        SELECT
+            count(*)::int AS total_listings,
+
+            count(*) FILTER (
+                WHERE status='OPEN'
+            )::int AS active,
+
+            count(*) FILTER (
+                WHERE status='RESERVED'
+            )::int AS reserved,
+
+            count(*) FILTER (
+                WHERE status='SOLD'
+            )::int AS sold,
+
+            count(*) FILTER (
+                WHERE status='CANCELLED'
+            )::int AS cancelled,
+
+            count(*) FILTER (
+                WHERE status='ARCHIVED'
+            )::int AS archived,
+
+            count(*) FILTER (
+                WHERE status='EXPIRED'
+            )::int AS expired,
+
+            count(*) FILTER (
+                WHERE kind='SALE'
+            )::int AS sale_listings,
+
+            count(*) FILTER (
+                WHERE kind='WANTED'
+            )::int AS wanted_listings,
+
+            COALESCE(sum(price) FILTER (
+                WHERE kind='SALE'
+                  AND status='OPEN'
+            ),0)::text AS active_sale_value,
+
+            COALESCE(sum(price) FILTER (
+                WHERE kind='SALE'
+                  AND status='SOLD'
+            ),0)::text AS sold_listing_value
+
+        FROM listings
+        WHERE owner=$1
+          AND community=$2
+          AND kind IN ('SALE','WANTED')
+    `,[u.id,u.community]);
+
+    return {
+        ...summary,
+        currency:'INR'
+    };
+}
+
+@Get('marketplace/listings/:id')
+async marketplaceListingDetails(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+) {
+    const u = await user(h);
+
+    const [listing] = await q(`
+        SELECT
+            l.id,l.owner,l.community,l.item,
+            l.description,l.price,l.kind,l.status,
+            l.category,l.item_condition,
+            l.negotiable,l.currency,l.revision,
+            l.created_at,l.updated_at,
+            l.sold_at,l.cancelled_at,l.archived_at,
+            u.name AS owner_name
+        FROM listings l
+        JOIN "User" u ON u.id=l.owner
+        WHERE l.id=$1
+          AND l.community=$2
+          AND l.kind IN ('SALE','WANTED')
+          AND (
+              l.owner=$3
+              OR l.status='OPEN'
+          )
+    `,[id,u.community,u.id]);
+
+    if (!listing)
+        fail('Marketplace listing not found',404);
+
+    return {
+        ...listing,
+        is_owner:listing.owner===u.id
+    };
+}
+
+@Get('availability')
+async availability(@Headers('authorization') h:string) {
+    const u = await user(h);
+
+    return q(`
+        SELECT l.id,l.item,l.description,l.price,
+               l.owner,l.available_from,l.expires_at,
+               u.name AS owner_name,
+               CASE
+                   WHEN l.available_from>now()
+                   THEN 'SCHEDULED'
+                   ELSE 'AVAILABLE'
+               END AS availability_status
+        FROM listings l
+        JOIN "User" u ON u.id=l.owner
+        WHERE l.community=$1
+          AND l.kind='AVAILABLE'
+          AND l.status='OPEN'
+          AND l.expires_at>now()
+          AND NOT EXISTS (
+              SELECT 1 FROM availability_reservations a
+              WHERE a.listing_id=l.id
+              AND a.status IN ('PENDING','CONFIRMED','ACTIVE')
+          )
+        ORDER BY l.available_from
+        LIMIT 100
+    `,[u.community]);
+}
+
+@Get('availability/mine')
+async myAvailability(@Headers('authorization') h:string) {
+    const u = await user(h);
+
+    return q(`
+        SELECT l.id,l.item,l.description,l.price,
+               l.available_from,l.expires_at,
+               l.status,l.created_at,l.updated_at,
+               CASE
+                   WHEN l.status<>'OPEN' THEN l.status
+                   WHEN l.expires_at<=now() THEN 'EXPIRED'
+                   WHEN EXISTS (
+                       SELECT 1
+                       FROM availability_reservations a
+                       WHERE a.listing_id=l.id
+                       AND a.status IN (
+                           'PENDING','CONFIRMED','ACTIVE'
+                       )
+                   ) THEN 'RESERVED'
+                   WHEN l.available_from>now() THEN 'SCHEDULED'
+                   ELSE 'AVAILABLE'
+               END AS availability_status
+        FROM listings l
+        WHERE l.owner=$1
+          AND l.community=$2
+          AND l.kind='AVAILABLE'
+        ORDER BY l.created_at DESC
+        LIMIT 100
+    `,[u.id,u.community]);
+}
+
+@Patch('availability/:id/extend')
+async extendAvailability(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    const u = await user(h);
+    const hours = num(b.hours,1,720);
+
+    const [listing] = await q(`
+        UPDATE listings
+        SET expires_at=expires_at+$4::int*interval '1 hour',
+            updated_at=now()
+        WHERE id=$1
+          AND owner=$2
+          AND community=$3
+          AND kind='AVAILABLE'
+          AND status='OPEN'
+          AND expires_at>now()
+          AND expires_at+$4::int*interval '1 hour'
+              <=now()+interval '60 days'
+        RETURNING id,available_from,expires_at,status
+    `,[id,u.id,u.community,hours]);
+
+    if (!listing)
+        fail('Availability cannot be extended',409);
+
+    await signal();
+    return listing;
+}
+
+@Post('availability/:id/cancel')
+async cancelAvailability(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+) {
+    const u = await user(h);
+
+    await tx(async c => {
+        const [l] = await q(`
+            SELECT id,status,expires_at
+            FROM listings
+            WHERE id=$1
+              AND owner=$2
+              AND community=$3
+              AND kind='AVAILABLE'
+            FOR UPDATE
+        `,[id,u.id,u.community],c);
+
+        if (!l) fail('Availability not found',404);
+
+        if (l.status!=='OPEN' ||
+            new Date(l.expires_at)<=new Date())
+            fail('Availability is not open',409);
+
+        const active = await q(`
+            SELECT id
+            FROM availability_reservations
+            WHERE listing_id=$1
+              AND status IN (
+                  'PENDING','CONFIRMED','ACTIVE'
+              )
+        `,[id],c);
+
+        if (active.length)
+            fail('Resolve active reservation first',409);
+
+        await q(`
+            UPDATE listings
+            SET status='CANCELLED',
+                cancelled_at=now(),
+                updated_at=now()
+            WHERE id=$1
+        `,[id],c);
+    });
+
+    await signal();
+    return {ok:true};
+}
+
+
+@Post('availability/:id/reserve')
+async reserveAvailability(
+    @Headers('authorization') h:string,
+    @Param('id') id:string,
+    @Body() b:any
+) {
+    const u=await user(h);
+    const requestId=str(b.request_id,100);
+    const reservationId=randomUUID();
+
+    await tx(async c=>{
+        const [r]=await q(`
+            SELECT * FROM requests
+            WHERE id=$1 AND owner=$2 AND community=$3
+            FOR UPDATE
+        `,[requestId,u.id,u.community],c);
+
+        if(!r || r.status!=='OPEN' || r.intent!=='BORROW')
+            fail('Borrow request unavailable',409);
+
+        const [l]=await q(`
+            SELECT * FROM listings
+            WHERE id=$1 AND community=$2
+            FOR UPDATE
+        `,[id,u.community],c);
+
+        if(!l || l.owner===u.id ||
+           l.kind!=='AVAILABLE' || l.status!=='OPEN')
+            fail('Resource unavailable',409);
+
+        if(r.budget!==null && l.price>r.budget)
+            fail('Resource exceeds request budget',409);
+
+        const from=new Date();
+        const until=new Date(
+            from.getTime()+r.hours*3600000
+        );
+
+        if(!l.available_from || !l.expires_at ||
+           new Date(l.available_from)>from ||
+           new Date(l.expires_at)<until)
+            fail('Insufficient availability duration',409);
+
+        const existing=await q(`
+            SELECT id FROM availability_reservations
+            WHERE (listing_id=$1 OR request_id=$2)
+            AND status IN ('PENDING','CONFIRMED','ACTIVE')
+        `,[id,requestId],c);
+
+        if(existing.length)
+            fail('Active reservation already exists',409);
+
+        await q(`
+            INSERT INTO availability_reservations(
+                id,listing_id,request_id,requester,
+                reserved_from,reserved_until
+            ) VALUES($1,$2,$3,$4,$5,$6)
+        `,[
+            reservationId,id,requestId,u.id,from,until
+        ],c);
+
+        await notify(
+            c,l.owner,
+            'New reservation request for '+l.item
+        );
+    });
+
+    await signal();
+    return {id:reservationId,status:'PENDING'};
+}
+
+@Get('reservations')
+async reservations(@Headers('authorization') h:string) {
+    const u=await user(h);
+
+    return q(`
+        SELECT a.*,l.item,l.price,
+               l.owner AS provider,
+               p.name AS provider_name,
+               b.name AS requester_name
+        FROM availability_reservations a
+        JOIN listings l ON l.id=a.listing_id
+        JOIN "User" p ON p.id=l.owner
+        JOIN "User" b ON b.id=a.requester
+        WHERE l.community=$1
+        AND (a.requester=$2 OR l.owner=$2)
+        ORDER BY a.created_at DESC
+        LIMIT 100
+    `,[u.community,u.id]);
+}
+
+@Post('reservations/:id/confirm')
+async confirmReservation(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+) {
+    const u=await user(h);
+    const exchangeId=randomUUID();
+
+    await tx(async c=>{
+        const [ref]=await q(`
+            SELECT a.request_id,a.listing_id
+            FROM availability_reservations a
+            JOIN listings l ON l.id=a.listing_id
+            WHERE a.id=$1 AND l.owner=$2
+            AND l.community=$3
+        `,[id,u.id,u.community],c);
+
+        if(!ref) fail('Reservation not found',404);
+
+        const [r]=await q(`
+            SELECT * FROM requests
+            WHERE id=$1 FOR UPDATE
+        `,[ref.request_id],c);
+
+        const [l]=await q(`
+            SELECT * FROM listings
+            WHERE id=$1 FOR UPDATE
+        `,[ref.listing_id],c);
+
+        const [a]=await q(`
+            SELECT * FROM availability_reservations
+            WHERE id=$1 FOR UPDATE
+        `,[id],c);
+
+        if(a.status!=='PENDING' ||
+           r.status!=='OPEN' ||
+           l.status!=='OPEN')
+            fail('Reservation unavailable',409);
+
+        const from=new Date();
+        const until=new Date(
+            from.getTime()+r.hours*3600000
+        );
+
+        if(new Date(a.reserved_until)<=from ||
+           new Date(l.available_from)>from ||
+           new Date(l.expires_at)<until)
+            fail('Reservation window unavailable',409);
+
+        await q(`
+            INSERT INTO exchanges(
+                id,request_id,borrower,provider,
+                intent,price,hours
+            ) VALUES($1,$2,$3,$4,'BORROW',$5,$6)
+        `,[
+            exchangeId,r.id,a.requester,
+            l.owner,l.price,r.hours
+        ],c);
+
+        await q(`
+            INSERT INTO exchange_events(
+                id,exchange_id,actor_id,
+                event_type,new_status,details
+            )
+            VALUES(
+                $1,$2,$3,
+                'EXCHANGE_ACCEPTED',
+                'ACCEPTED',$4::jsonb
+            )
+        `,[
+            randomUUID(),exchangeId,u.id,
+            JSON.stringify({
+                source:'RESERVATION',
+                reservation_id:id,
+                listing_id:l.id
+            })
+        ],c);
+
+        await q(`
+            UPDATE availability_reservations
+            SET status='CONFIRMED',
+                reserved_from=$2,
+                reserved_until=$3,
+                updated_at=now()
+            WHERE id=$1
+        `,[id,from,until],c);
+
+        await q(`
+            UPDATE requests SET status='MATCHED'
+            WHERE id=$1
+        `,[r.id],c);
+
+        await q(`
+            UPDATE offers SET status='REJECTED'
+            WHERE request_id=$1 AND status='OPEN'
+        `,[r.id],c);
+
+        await notify(
+            c,a.requester,
+            'Reservation confirmed: '+l.item
+        );
+    });
+
+    await signal();
+    return {id:exchangeId,status:'CONFIRMED'};
+}
+
+@Post('reservations/:id/cancel')
+async cancelReservation(
+    @Headers('authorization') h:string,
+    @Param('id') id:string
+) {
+    const u=await user(h);
+
+    await tx(async c=>{
+        const [a]=await q(`
+            SELECT a.*,l.owner,l.item
+            FROM availability_reservations a
+            JOIN listings l ON l.id=a.listing_id
+            WHERE a.id=$1 AND l.community=$2
+            AND (a.requester=$3 OR l.owner=$3)
+            FOR UPDATE OF a
+        `,[id,u.community,u.id],c);
+
+        if(!a) fail('Reservation not found',404);
+
+        if(a.status!=='PENDING')
+            fail('Only pending reservations can be cancelled',409);
+
+        await q(`
+            UPDATE availability_reservations
+            SET status='CANCELLED',updated_at=now()
+            WHERE id=$1
+        `,[id],c);
+
+        await notify(
+            c,
+            u.id===a.requester?a.owner:a.requester,
+            'Reservation cancelled: '+a.item
+        );
+    });
+
+    await signal();
+    return {ok:true};
+}
+
+@Get('requests/:id/matches')
+async matches(
+    @Headers('authorization') h: string,
+    @Param('id') id: string
+) {
+    const u = await user(h);
+
+    const [r] = await q(
+        `SELECT id, item, description, intent, budget,
+                hours, status, embedding::text AS embedding,
+                embedding_model
+         FROM requests
+         WHERE id=$1 AND owner=$2 AND community=$3`,
+        [id, u.id, u.community]
+    );
+
+    if (!r) fail('Not found', 404);
+    if (r.status !== 'OPEN') return [];
+
+    let requestVector =
+        r.embedding_model === EMBEDDING_MODEL
+            ? r.embedding
+            : null;
+
+    if (!requestVector) {
+        requestVector = await saveEmbedding(
+            'requests',
+            r.id,
+            r.item
+        );
+    }
+
+    const filters = [
+        u.community,
+        u.id,
+        r.intent === 'BUY' ? 'SALE' : 'AVAILABLE',
+        r.budget,
+        r.hours
+    ];
+
+    const candidates = await q(
+        `SELECT l.id, l.community, l.owner, l.item,
+                l.description, l.price, l.kind,
+                l.expires_at, l.status, l.created_at,
+                u.name AS owner_name,
+                l.embedding_model,
+                l.embedding IS NOT NULL AS has_embedding
+         FROM listings l
+         JOIN "User" u ON u.id=l.owner
+         WHERE l.community=$1
+           AND l.owner<>$2
+           AND l.status='OPEN'
+           AND l.kind=$3
+           AND (
+               l.kind <> 'AVAILABLE' OR
+               l.available_from <= now()
+           )
+           AND NOT EXISTS (
+               SELECT 1
+               FROM availability_reservations a
+               WHERE a.listing_id=l.id
+                 AND a.status IN (
+                     'PENDING','CONFIRMED','ACTIVE'
+                 )
+           )
+           AND ($4::int IS NULL OR l.price<=$4)
+           AND (
+               l.expires_at IS NULL OR
+               l.expires_at > now()
+           )
+           AND (
+               l.kind <> 'AVAILABLE' OR
+               l.expires_at IS NULL OR
+               l.expires_at >=
+                   now() + $5::int * interval '1 hour'
+           )
+         ORDER BY l.created_at DESC
+         LIMIT 100`,
+        filters
+    );
+
+    const missing = candidates.filter(
+        l => !l.has_embedding ||
+             l.embedding_model !== EMBEDDING_MODEL
+    );
+
+    if (requestVector && missing.length) {
+        try {
+            const response = await fetch(
+                process.env.AI_URL + '/embed',
+                {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        texts: missing.map(
+                            l => 'search_document: ' +
+                            (l.item + ' ' + l.description)
+                                .slice(0, 900)
+                        )
+                    }),
+                    signal: AbortSignal.timeout(50000)
+                }
+            );
+
+            if (response.ok) {
+                const data: any = await response.json();
+
+                if (data.model === EMBEDDING_MODEL) {
+                    for (let i = 0; i < missing.length; i++) {
+                        const v = data.embeddings?.[i];
+
+                        if (
+                            Array.isArray(v) &&
+                            v.length === 768 &&
+                            v.every(
+                                (x: unknown) =>
+                                    typeof x === 'number' &&
+                                    Number.isFinite(x)
+                            )
+                        ) {
+                            await q(
+                                `UPDATE listings
+                                 SET embedding=$2::vector,
+                                     embedding_model=$3
+                                 WHERE id=$1`,
+                                [
+                                    missing[i].id,
+                                    JSON.stringify(v),
+                                    EMBEDDING_MODEL
+                                ]
+                            );
+                        }
+                    }
+                }
+            }
+        } catch {
+            // Keyword fallback remains available.
+        }
+    }
+
+    const similarities = new Map<string, number>();
+
+    if (requestVector && candidates.length) {
+        const rows = await q(
+            `SELECT id,
+                    1 - (embedding <=> $1::vector)
+                    AS similarity
+             FROM listings
+             WHERE community=$2
+               AND id=ANY($3::text[])
+               AND embedding IS NOT NULL
+               AND embedding_model=$4`,
+            [
+                requestVector,
+                u.community,
+                candidates.map(l => l.id),
+                EMBEDDING_MODEL
+            ]
+        );
+
+        for (const row of rows) {
+            const value = Number(row.similarity);
+
+            if (Number.isFinite(value)) {
+                similarities.set(
+                    row.id,
+                    Math.max(0, Math.min(1, value))
+                );
+            }
+        }
+    }
+
+    const queryWords = normalizedWords(r.item);
+
+    return candidates.map(l => {
+        const listingWords = normalizedWords(
+            l.item + ' ' + l.description
+        );
+
+        const keyword = [...queryWords]
+            .filter(w => listingWords.has(w))
+            .length / Math.max(1, queryWords.size);
+
+        const semantic = similarities.get(l.id);
+
+        const score = semantic === undefined
+            ? keyword
+            : 0.75 * semantic + 0.25 * keyword;
+
+        const eligible =
+            keyword >= 0.5 ||
+            (semantic !== undefined && semantic >= 0.65);
+
+        const {
+            has_embedding,
+            embedding_model,
+            ...listing
+        } = l;
+
+        return {
+            ...listing,
+            score: Number(score.toFixed(4)),
+            semantic_score: semantic ?? null,
+            keyword_score: keyword,
+            matching_mode: semantic === undefined
+                ? 'KEYWORD'
+                : 'HYBRID',
+            eligible,
+            reason: semantic === undefined
+                ? 'Compatible community, intent, budget and keyword overlap'
+                : 'Semantic similarity, keyword overlap and availability checks'
+        };
+    })
+    .filter(l => l.eligible)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 20)
+    .map(({eligible, ...listing}) => listing);
+}
+
+@Get('notifications') async notifications(@Headers('authorization') h:string){const u=await user(h);return q('SELECT * FROM notifications WHERE recipient=$1 ORDER BY created_at DESC LIMIT 100',[u.id])}
+@Post('notifications/read') async read(@Headers('authorization') h:string){const u=await user(h);await q('UPDATE notifications SET read_at=now() WHERE recipient=$1 AND read_at IS NULL',[u.id]);return {ok:true}}
+@Get('demand') async demand(@Headers('authorization') h:string){const u=await user(h);return q("SELECT lower(item) AS item,count(*)::int AS demand FROM requests WHERE community=$1 AND created_at>now()-interval '30 days' GROUP BY lower(item) ORDER BY demand DESC LIMIT 20",[u.community])}
+}
+@Module({controllers:[Api]}) class AppModule{}
+async function main(){const app=await NestFactory.create(AppModule);app.use(helmet());app.use(rateLimit({windowMs:60000,limit:180}));app.enableCors({origin:['http://localhost:3000','http://127.0.0.1:3000']});SwaggerModule.setup('docs',app,SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('CigHive').setVersion('0.1').addBearerAuth().build()));io=new Server(app.getHttpServer(),{cors:{origin:['http://localhost:3000','http://127.0.0.1:3000']}});io.use(async(s,next)=>{try{await user('Bearer '+s.handshake.auth.token);next()}catch{next(new Error('Unauthorized'))}});const sub=redis.duplicate();await sub.subscribe('cighive:refresh');sub.on('message',()=>io.emit('refresh'));await app.listen(4000,'0.0.0.0')}
+main();
