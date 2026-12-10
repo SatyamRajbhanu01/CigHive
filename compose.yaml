@@ -1,0 +1,64 @@
+name: cighive
+
+services:
+  db:
+    container_name: cighive-db
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: cighive
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be configured}
+      POSTGRES_DB: cighive
+    volumes: [dbdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U cighive']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  redis:
+    container_name: cighive-redis
+    image: redis:7-alpine
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  ai:
+    container_name: cighive-ai
+    build: apps/ai-service
+    environment:
+      AI_PROVIDER: ${AI_PROVIDER:-auto}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+  api:
+    container_name: cighive-api
+    build: apps/api
+    environment:
+      DATABASE_URL: postgresql://cighive:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be configured}@db:5432/cighive
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be configured}
+      COMMUNITY_JOIN_CODE: ${COMMUNITY_JOIN_CODE:?COMMUNITY_JOIN_CODE must be configured}
+      AI_URL: http://ai:8000
+      REDIS_HOST: redis
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    ports: ['127.0.0.1:4000:4000']
+  worker:
+    container_name: cighive-worker
+    build: apps/worker
+    environment:
+      DATABASE_URL: postgresql://cighive:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be configured}@db:5432/cighive
+      REDIS_HOST: redis
+      AI_URL: http://ai:8000
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      api: {condition: service_started}
+  web:
+    container_name: cighive-web
+    build: apps/web
+    ports: ['127.0.0.1:3000:3000']
+    depends_on: [api]
+volumes:
+  dbdata:
