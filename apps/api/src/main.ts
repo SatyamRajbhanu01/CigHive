@@ -779,17 +779,71 @@ await q(`
 
 await q("UPDATE requests SET status='MATCHED' WHERE id=$1",[r.id],c);await q("UPDATE offers SET status=CASE WHEN id=$1 THEN 'ACCEPTED' ELSE 'REJECTED' END WHERE request_id=$2",[id,r.id],c);await notify(c,r.provider,'Your offer was accepted')});await refreshCommunity(u.community);return {id:eid}}
 @Get('exchanges') async exchanges(@Headers('authorization') h:string){const u=await user(h);return q('SELECT e.*,r.item FROM exchanges e JOIN requests r ON r.id=e.request_id WHERE (borrower=$1 OR provider=$1) AND r.community=$2 ORDER BY e.created_at DESC',[u.id,u.community])}
-@Post('exchanges/:id/advance') async advance(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);await tx(async c=>{const [e]=await q('SELECT e.* FROM exchanges e JOIN requests r ON r.id=e.request_id WHERE e.id=$1 AND r.community=$2 AND (borrower=$3 OR provider=$3) FOR UPDATE OF e',[id,u.community,u.id],c);if(!e)fail('Not found',404);let next='';if(e.status==='ACCEPTED'&&u.id===e.provider)next='HANDOVER_PENDING';if(e.status==='HANDOVER_PENDING'&&u.id===e.borrower)next=e.intent==='BUY'?'COMPLETED':'BORROWED';if(['BORROWED','DUE_SOON','OVERDUE'].includes(e.status)&&u.id===e.borrower)next='RETURNED';if(e.status==='RETURNED'&&u.id===e.provider)next='COMPLETED';if(!next)fail('Invalid transition or actor',409);
+@Post('exchanges/:id/advance') async advance(@Headers('authorization') h:string,@Param('id') id:string){const u=await user(h);
+let publicChanged=false;
+let adminChanged=false;
+await tx(async c=>{const [e]=await q('SELECT e.* FROM exchanges e JOIN requests r ON r.id=e.request_id WHERE e.id=$1 AND r.community=$2 AND (borrower=$3 OR provider=$3) FOR UPDATE OF e',[id,u.community,u.id],c);if(!e)fail('Not found',404);let next='';if(e.status==='ACCEPTED'&&u.id===e.provider)next='HANDOVER_PENDING';if(e.status==='HANDOVER_PENDING'&&u.id===e.borrower)next=e.intent==='BUY'?'COMPLETED':'BORROWED';if(['BORROWED','DUE_SOON','OVERDUE'].includes(e.status)&&u.id===e.borrower)next='RETURNED';if(e.status==='RETURNED'&&u.id===e.provider)next='COMPLETED';if(!next)fail('Invalid transition or actor',409);
+
+if(e.status==='ACCEPTED'){
+    const [deadline]=await q(`
+        SELECT clock_timestamp() >=
+            COALESCE(
+                preparation_due_at,
+                created_at+interval '60 minutes'
+            ) AS expired
+        FROM exchanges
+        WHERE id=$1
+    `,[id],c);
+
+    if(deadline.expired)
+        fail('Handover deadline exceeded',409);
+}
+
+publicChanged=next==='COMPLETED';
 
 if(
-    e.status==='ACCEPTED'
-    && Date.now() >=
-       new Date(e.created_at).getTime()+3600000
+    e.marketplace_listing_id &&
+    next==='COMPLETED'
 ){
-    fail('Handover deadline exceeded',409);
+    adminChanged=true;
+}
+
+if(next==='RETURNED'){
+    const [activeAdminDispute]=await q(`
+        SELECT id
+        FROM exchange_disputes
+        WHERE exchange_id=$1
+        AND status IN ('OPEN','UNDER_REVIEW')
+    `,[id],c);
+
+    if(activeAdminDispute)
+        adminChanged=true;
 }
 
 
+
+if(
+    e.marketplace_listing_id &&
+    next==='HANDOVER_PENDING'
+){
+    const [inventory]=await q(`
+        SELECT id
+        FROM listings
+        WHERE id=$1
+        AND owner=$2
+        AND community=$3
+        AND kind='SALE'
+        AND status='RESERVED'
+        FOR UPDATE
+    `,[
+        e.marketplace_listing_id,
+        e.provider,
+        u.community
+    ],c);
+
+    if(!inventory)
+        fail('Reserved marketplace inventory not found',409);
+}
 
 if(next==='BORROWED'){
     const [activeDispute]=await q(`
@@ -855,37 +909,49 @@ if(next==='COMPLETED'){
 }
 
 
-await q(`
+const [transitioned]=await q(`
     UPDATE exchanges
     SET status=$2,
-        updated_at=now(),
+        updated_at=statement_timestamp(),
+        handover_prepared_at=CASE
+            WHEN marketplace_listing_id IS NOT NULL
+            AND $2='HANDOVER_PENDING'
+            THEN statement_timestamp()
+            ELSE handover_prepared_at
+        END,
+        receipt_due_at=CASE
+            WHEN marketplace_listing_id IS NOT NULL
+            AND $2='HANDOVER_PENDING'
+            THEN statement_timestamp()+interval '24 hours'
+            ELSE receipt_due_at
+        END,
         due_at=CASE
             WHEN $2='BORROWED'
-            THEN now()+hours*interval '1 hour'
+            THEN statement_timestamp()+hours*interval '1 hour'
             ELSE due_at
         END,
         original_due_at=CASE
             WHEN $2='BORROWED'
             THEN COALESCE(
                 original_due_at,
-                now()+hours*interval '1 hour'
+                statement_timestamp()+hours*interval '1 hour'
             )
             ELSE original_due_at
         END,
         handover_at=CASE
             WHEN $2='BORROWED'
             OR ($2='COMPLETED' AND intent='BUY')
-            THEN COALESCE(handover_at,now())
+            THEN COALESCE(handover_at,statement_timestamp())
             ELSE handover_at
         END,
         returned_at=CASE
             WHEN $2='RETURNED'
-            THEN now()
+            THEN statement_timestamp()
             ELSE returned_at
         END,
         completed_at=CASE
             WHEN $2='COMPLETED'
-            THEN now()
+            THEN statement_timestamp()
             ELSE completed_at
         END,
         overdue_minutes=CASE
@@ -894,7 +960,7 @@ await q(`
             THEN GREATEST(
                 0,
                 FLOOR(
-                    EXTRACT(EPOCH FROM (now()-due_at))/60
+                    EXTRACT(EPOCH FROM (statement_timestamp()-due_at))/60
                 )::integer
             )
             ELSE overdue_minutes
@@ -903,7 +969,7 @@ await q(`
             WHEN $2='BORROWED' THEN NULL
             WHEN $2='RETURNED'
             THEN CASE
-                WHEN due_at<now() THEN due_at
+                WHEN due_at<statement_timestamp() THEN due_at
                 ELSE NULL
             END
             ELSE overdue_since
@@ -911,24 +977,50 @@ await q(`
         escalation_level=CASE
             WHEN $2='BORROWED' THEN 0
             WHEN $2='RETURNED' THEN CASE
-                WHEN due_at<=now()-interval '48 hours' THEN 4
-                WHEN due_at<=now()-interval '24 hours' THEN 3
-                WHEN due_at<=now()-interval '6 hours' THEN 2
-                WHEN due_at<=now()-interval '1 hour' THEN 1
+                WHEN due_at<=statement_timestamp()-interval '48 hours' THEN 4
+                WHEN due_at<=statement_timestamp()-interval '24 hours' THEN 3
+                WHEN due_at<=statement_timestamp()-interval '6 hours' THEN 2
+                WHEN due_at<=statement_timestamp()-interval '1 hour' THEN 1
                 ELSE 0
             END
             ELSE escalation_level
         END
     WHERE id=$1
-`,[id,next],c);
+    AND (
+        status<>'ACCEPTED'
+        OR COALESCE(
+            preparation_due_at,
+            created_at+interval '60 minutes'
+        )>clock_timestamp()
+    )
+    RETURNING
+        id,
+        updated_at::text AS updated_at
+`,[id,next],c).catch((error:any)=>{
+    if(
+        error?.code==='23514' &&
+        error?.message==='Marketplace preparation deadline exceeded'
+    ){
+        fail('Handover deadline exceeded',409);
+    }
+
+    throw error;
+});
+
+if(!transitioned)
+    fail('Handover deadline exceeded',409);
 
 await q(`
     INSERT INTO exchange_events(
         id,exchange_id,actor_id,
-        event_type,previous_status,new_status
+        event_type,previous_status,new_status,
+        created_at
     )
-    VALUES($1,$2,$3,'STATUS_CHANGED',$4,$5)
-`,[randomUUID(),id,u.id,e.status,next],c);
+    VALUES($1,$2,$3,'STATUS_CHANGED',$4,$5,$6)
+`,[
+    randomUUID(),id,u.id,e.status,next,
+    transitioned.updated_at
+],c);
 
 if(['RETURNED','COMPLETED'].includes(next)){
     const cancelled=await q(`
@@ -959,7 +1051,15 @@ if(['RETURNED','COMPLETED'].includes(next)){
         ],c);
     }
 }
-if(next==='COMPLETED'){await q("UPDATE requests SET status='COMPLETED' WHERE id=$1",[e.request_id],c);if(e.intent==='BORROW'){const late=new Date(e.returned_at)>new Date(e.due_at);await q('INSERT INTO reliability VALUES($1,$2,$3,$4,$5)',[randomUUID(),id,e.borrower,late?-2:5,late?'Late return':'On-time return'],c)}}await notify(c,u.id===e.borrower?e.provider:e.borrower,'Exchange updated: '+next)});await refreshCommunity(u.community);return {ok:true}}
+if(next==='COMPLETED'){await q("UPDATE requests SET status='COMPLETED' WHERE id=$1",[e.request_id],c);if(e.intent==='BORROW'){const late=new Date(e.returned_at)>new Date(e.due_at);await q('INSERT INTO reliability VALUES($1,$2,$3,$4,$5)',[randomUUID(),id,e.borrower,late?-2:5,late?'Late return':'On-time return'],c)}}await notify(c,u.id===e.borrower?e.provider:e.borrower,'Exchange updated: '+next)});
+await refreshMembers(u.id);
+if(publicChanged)
+    await refreshCommunity(u.community);
+
+if(adminChanged)
+    await refreshAdmins(u.community);
+
+return {ok:true}}
 
 
 
@@ -992,9 +1092,9 @@ async cancelExchange(
         await q(`
             UPDATE exchanges
             SET status='CANCELLED',
-                cancelled_at=now(),
+                cancelled_at=statement_timestamp(),
                 cancellation_reason=$2,
-                updated_at=now()
+                updated_at=statement_timestamp()
             WHERE id=$1
         `,[id,reason],c);
 
@@ -1024,12 +1124,13 @@ async cancelExchange(
             INSERT INTO exchange_events(
                 id,exchange_id,actor_id,
                 event_type,previous_status,
-                new_status,details
+                new_status,details,created_at
             )
             VALUES(
                 $1,$2,$3,
                 'EXCHANGE_CANCELLED',
-                $4,'CANCELLED',$5::jsonb
+                $4,'CANCELLED',$5::jsonb,
+                (SELECT cancelled_at FROM exchanges WHERE id=$2)
             )
         `,[
             randomUUID(),id,u.id,e.status,
@@ -1135,7 +1236,13 @@ async raiseDispute(
             }
         }
 
+        const marketplaceDamageReport=
+            Boolean(e.marketplace_listing_id) &&
+            e.status==='HANDOVER_PENDING' &&
+            u.id===e.borrower;
+
         if(category==='DAMAGED_ITEM' &&
+           !marketplaceDamageReport &&
            ![
                'BORROWED','DUE_SOON',
                'OVERDUE','RETURNED','COMPLETED'
@@ -1185,7 +1292,14 @@ async raiseDispute(
             JSON.stringify({
                 dispute_id:disputeId,
                 category,
-                dispute_status:'OPEN'
+                dispute_status:'OPEN',
+                transaction_type:
+                    e.marketplace_listing_id
+                    ? 'MARKETPLACE'
+                    : 'COMMUNITY',
+                exchange_status:e.status,
+                receipt_overdue:
+                    Boolean(e.receipt_overdue_at)
             })
         ],c);
 
@@ -1286,6 +1400,60 @@ async myDisputes(
 }
 
 
+@Get('admin/marketplace/overdue-receipts')
+async adminOverdueMarketplaceReceipts(
+    @Headers('authorization') h:string
+){
+    const u=await disputeAdmin(h);
+
+    return q(`
+        SELECT
+            e.id AS exchange_id,
+            e.marketplace_listing_id,
+            r.item,
+            e.status,
+            e.price,
+            e.borrower AS buyer_id,
+            e.provider AS seller_id,
+            buyer.name AS buyer_name,
+            seller.name AS seller_name,
+            e.handover_prepared_at,
+            e.receipt_due_at,
+            e.receipt_overdue_at,
+            l.status AS inventory_status,
+            GREATEST(
+                0,
+                FLOOR(
+                    EXTRACT(
+                        EPOCH FROM (
+                            clock_timestamp()-e.receipt_due_at
+                        )
+                    )/60
+                )
+            )::integer AS receipt_overdue_minutes,
+            d.id AS active_dispute_id,
+            d.status AS active_dispute_status
+        FROM exchanges e
+        JOIN requests r
+            ON r.id=e.request_id
+        JOIN listings l
+            ON l.id=e.marketplace_listing_id
+        JOIN "User" buyer
+            ON buyer.id=e.borrower
+        JOIN "User" seller
+            ON seller.id=e.provider
+        LEFT JOIN exchange_disputes d
+            ON d.exchange_id=e.id
+            AND d.status IN ('OPEN','UNDER_REVIEW')
+        WHERE r.community=$1
+        AND e.marketplace_listing_id IS NOT NULL
+        AND e.status='HANDOVER_PENDING'
+        AND e.receipt_due_at<=clock_timestamp()
+        ORDER BY e.receipt_due_at,e.id
+        LIMIT 200
+    `,[u.community]);
+}
+
 @Get('admin/disputes')
 async adminDisputes(
     @Headers('authorization') h:string
@@ -1298,6 +1466,23 @@ async adminDisputes(
             r.item,
             e.intent,
             e.status AS exchange_status,
+            e.marketplace_listing_id,
+            CASE
+                WHEN e.marketplace_listing_id IS NOT NULL
+                THEN 'MARKETPLACE'
+                ELSE 'COMMUNITY'
+            END AS transaction_type,
+            e.preparation_due_at,
+            e.handover_prepared_at,
+            e.receipt_due_at,
+            e.receipt_overdue_at,
+            (
+                e.status='HANDOVER_PENDING'
+                AND COALESCE(
+                    e.receipt_due_at<=clock_timestamp(),
+                    false
+                )
+            ) AS receipt_deadline_passed,
             e.due_at,
             e.overdue_minutes,
             e.escalation_level,
@@ -1453,6 +1638,30 @@ async recoverDisputedExchange(
                 409
             );
 
+        if(e.marketplace_listing_id){
+
+            const [inventory]=await q(`
+                SELECT id
+                FROM listings
+                WHERE id=$1
+                AND owner=$2
+                AND community=$3
+                AND kind='SALE'
+                AND status='RESERVED'
+                FOR UPDATE
+            `,[
+                e.marketplace_listing_id,
+                e.provider,
+                u.community
+            ],c);
+
+            if(!inventory)
+                fail(
+                    'Reserved marketplace inventory not found',
+                    409
+                );
+        }
+
         const [activeReservation]=await q(`
             SELECT id
             FROM availability_reservations
@@ -1469,9 +1678,9 @@ async recoverDisputedExchange(
         await q(`
             UPDATE exchanges
             SET status='CANCELLED',
-                cancelled_at=now(),
+                cancelled_at=statement_timestamp(),
                 cancellation_reason=$2,
-                updated_at=now()
+                updated_at=statement_timestamp()
             WHERE id=$1
         `,[e.id,resolution],c);
 
@@ -1511,12 +1720,13 @@ async recoverDisputedExchange(
             INSERT INTO exchange_events(
                 id,exchange_id,actor_id,
                 event_type,previous_status,
-                new_status,details
+                new_status,details,created_at
             )
             VALUES(
                 $1,$2,$3,
                 'DISPUTED_HANDOVER_CANCELLED',
-                $4,'CANCELLED',$5::jsonb
+                $4,'CANCELLED',$5::jsonb,
+                (SELECT cancelled_at FROM exchanges WHERE id=$2)
             )
         `,[
             randomUUID(),
@@ -1527,6 +1737,14 @@ async recoverDisputedExchange(
                 dispute_id:id,
                 action:'CANCEL_FAILED_HANDOVER',
                 confirmed_no_transfer:true,
+                transaction_type:
+                    e.marketplace_listing_id
+                    ? 'MARKETPLACE'
+                    : 'COMMUNITY',
+                marketplace_listing_id:
+                    e.marketplace_listing_id || null,
+                receipt_was_overdue:
+                    Boolean(e.receipt_overdue_at),
                 resolution
             })
         ],c);
@@ -3599,10 +3817,12 @@ async acceptMarketplaceNegotiation(
             INSERT INTO exchanges(
                 id,request_id,borrower,
                 provider,intent,price,hours,
-                marketplace_listing_id
+                marketplace_listing_id,
+                preparation_due_at
             )
             VALUES(
-                $1,$2,$3,$4,'BUY',$5,1,$6
+                $1,$2,$3,$4,'BUY',$5,1,$6,
+                now()+interval '60 minutes'
             )
         `,[
             exchangeId,
@@ -4078,6 +4298,29 @@ async marketplacePurchaseDetails(
             e.created_at,
             e.updated_at,
             e.handover_at,
+            e.preparation_due_at,
+            e.handover_prepared_at,
+            e.receipt_due_at,
+            e.receipt_overdue_at,
+
+            CASE
+                WHEN e.status='ACCEPTED'
+                THEN COALESCE(
+                    e.preparation_due_at,
+                    e.created_at+interval '60 minutes'
+                )<=clock_timestamp()
+                ELSE false
+            END AS preparation_deadline_passed,
+
+            CASE
+                WHEN e.status='HANDOVER_PENDING'
+                THEN COALESCE(
+                    e.receipt_due_at<=clock_timestamp(),
+                    false
+                )
+                ELSE false
+            END AS receipt_deadline_passed,
+
             e.completed_at,
             e.cancelled_at,
             e.cancellation_reason,
@@ -4156,11 +4399,14 @@ async marketplacePurchaseDetails(
         can_cancel:purchase.status==='ACCEPTED',
         can_prepare_handover:
             purchase.status==='ACCEPTED'
-            && purchase.seller_id===u.id,
+            && purchase.seller_id===u.id
+            && !purchase.preparation_deadline_passed
+            && purchase.current_listing_status==='RESERVED',
         can_confirm_receipt:
             purchase.status==='HANDOVER_PENDING'
             && purchase.buyer_id===u.id
             && !purchase.has_active_dispute
+            && purchase.current_listing_status==='RESERVED'
     };
 }
 

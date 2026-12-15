@@ -417,8 +417,14 @@ async function recoverMissedHandovers(){
             SELECT *
             FROM exchanges
             WHERE status='ACCEPTED'
-            AND created_at<=now()-interval '60 minutes'
-            ORDER BY created_at
+            AND COALESCE(
+                preparation_due_at,
+                created_at+interval '60 minutes'
+            )<=clock_timestamp()
+            ORDER BY COALESCE(
+                preparation_due_at,
+                created_at+interval '60 minutes'
+            ),id
             LIMIT 50
             FOR UPDATE SKIP LOCKED
         `);
@@ -427,10 +433,11 @@ async function recoverMissedHandovers(){
             await c.query(`
                 UPDATE exchanges
                 SET status='CANCELLED',
-                    cancelled_at=now(),
+                    cancelled_at=statement_timestamp(),
                     cancellation_reason='Handover deadline exceeded',
-                    updated_at=now()
+                    updated_at=statement_timestamp()
                 WHERE id=$1
+                AND status='ACCEPTED'
             `,[e.id]);
 
             await c.query(`
@@ -450,17 +457,22 @@ async function recoverMissedHandovers(){
             await c.query(`
                 INSERT INTO exchange_events(
                     id,exchange_id,event_type,
-                    previous_status,new_status,details
+                    previous_status,new_status,details,created_at
                 )
                 VALUES(
                     $1,$2,'HANDOVER_EXPIRED',
-                    $3,'CANCELLED',$4::jsonb
+                    $3,'CANCELLED',$4::jsonb,
+                    (SELECT cancelled_at FROM exchanges WHERE id=$2)
                 )
             `,[
                 randomUUID(),e.id,e.status,
                 JSON.stringify({
                     reason:'Handover deadline exceeded',
-                    timeout_minutes:60
+                    timeout_minutes:60,
+                    preparation_due_at:
+                        e.preparation_due_at || null,
+                    marketplace_purchase:
+                        Boolean(e.marketplace_listing_id)
                 })
             ]);
 
@@ -473,7 +485,9 @@ async function recoverMissedHandovers(){
                 `,[
                     randomUUID(),
                     member,
-                    'Exchange cancelled because handover was not initiated within 60 minutes'
+                    e.marketplace_listing_id
+                    ? 'Marketplace purchase cancelled because the seller preparation deadline expired'
+                    : 'Exchange cancelled because handover was not initiated within 60 minutes'
                 ]);
             }
 
@@ -1074,6 +1088,163 @@ async function processMarketplaceNegotiations(){
 
 }
 
+
+// Marketplace receipt deadlines are advisory.
+// Never release inventory after handover preparation
+// without an authorized lifecycle decision.
+
+async function processMarketplaceReceiptDeadlines(){
+
+    const c=await db.connect();
+
+    const affectedMembers=new Set();
+    const affectedAdmins=new Set();
+
+    let escalated=0;
+
+    try{
+
+        await c.query('BEGIN');
+
+        const {rows:overdue}=await c.query(`
+            SELECT
+                e.id,
+                e.borrower,
+                e.provider,
+                e.receipt_due_at::text
+                    AS receipt_due_at,
+                r.item,
+                r.community,
+                b."communityId" AS buyer_community,
+                p."communityId" AS seller_community
+            FROM exchanges e
+            JOIN requests r
+                ON r.id=e.request_id
+            JOIN "User" b
+                ON b.id=e.borrower
+            JOIN "User" p
+                ON p.id=e.provider
+            WHERE e.marketplace_listing_id IS NOT NULL
+            AND e.status='HANDOVER_PENDING'
+            AND e.receipt_due_at<=statement_timestamp()
+            AND e.receipt_overdue_at IS NULL
+            ORDER BY e.receipt_due_at,e.id
+            LIMIT 50
+            FOR UPDATE OF e SKIP LOCKED
+        `);
+
+        for(const e of overdue){
+
+            const {rows:updated}=await c.query(`
+                UPDATE exchanges
+                SET receipt_overdue_at=statement_timestamp(),
+                    updated_at=statement_timestamp()
+                WHERE id=$1
+                AND status='HANDOVER_PENDING'
+                AND receipt_due_at<=statement_timestamp()
+                AND receipt_overdue_at IS NULL
+                RETURNING
+                    receipt_overdue_at::text
+                        AS receipt_overdue_at
+            `,[e.id]);
+
+            if(!updated.length)
+                continue;
+
+            await c.query(`
+                INSERT INTO exchange_events(
+                    id,
+                    exchange_id,
+                    actor_id,
+                    event_type,
+                    previous_status,
+                    new_status,
+                    details,
+                    created_at
+                )
+                VALUES(
+                    $1,$2,NULL,
+                    'MARKETPLACE_RECEIPT_OVERDUE',
+                    'HANDOVER_PENDING',
+                    'HANDOVER_PENDING',
+                    $3::jsonb,
+                    $4
+                )
+            `,[
+                randomUUID(),
+                e.id,
+                JSON.stringify({
+                    receipt_due_at:e.receipt_due_at,
+                    receipt_overdue_at:
+                        updated[0].receipt_overdue_at,
+                    inventory_released:false,
+                    automatic_cancellation:false
+                }),
+                updated[0].receipt_overdue_at
+            ]);
+
+            const buyerMessage=
+                e.buyer_community===e.community
+                ? 'Receipt confirmation overdue for '+e.item+
+                  '. Confirm receipt if received, or raise a dispute.'
+                : 'A marketplace transaction requires your attention.';
+
+            const sellerMessage=
+                e.seller_community===e.community
+                ? 'Buyer receipt confirmation overdue for '+e.item+
+                  '. Inventory remains reserved.'
+                : 'A marketplace transaction requires your attention.';
+
+            await c.query(`
+                INSERT INTO notifications(
+                    id,recipient,message
+                )
+                VALUES
+                    ($1,$2,$3),
+                    ($4,$5,$6)
+            `,[
+                randomUUID(),
+                e.borrower,
+                buyerMessage,
+                randomUUID(),
+                e.provider,
+                sellerMessage
+            ]);
+
+            affectedMembers.add(e.borrower);
+            affectedMembers.add(e.provider);
+            affectedAdmins.add(e.community);
+
+            escalated++;
+        }
+
+        await c.query('COMMIT');
+
+    }catch(error){
+
+        await c.query('ROLLBACK').catch(()=>{});
+
+        throw error;
+
+    }finally{
+
+        c.release();
+    }
+
+    // Publish only after a successful database commit.
+
+    await refreshMembers(affectedMembers);
+
+    for(const community of affectedAdmins){
+        await publishRefresh('ADMIN',community);
+    }
+
+    console.log(
+        'Marketplace receipt deadlines: '+
+        escalated+' escalated'
+    );
+}
+
 const worker=new Worker('maintenance',async(job)=>{
 if(job.name==='match-scan'){
     await scanMatches();
@@ -1084,6 +1255,7 @@ if(job.name==='tick'){
     await recoverMissedHandovers();
     await processOverdueExchanges();
     await processMarketplaceNegotiations();
+    await processMarketplaceReceiptDeadlines();
 }
 
 const c=await db.connect();try{await c.query('BEGIN');const {rows:expiredReservations}=await c.query(`
