@@ -1562,3 +1562,35 @@
     }
 }
 
+
+/* Deployment-owner data management */
+.ch-reset-summary {
+    display:grid;
+    grid-template-columns:repeat(auto-fit,minmax(160px,1fr));
+    gap:14px;
+}
+.ch-reset-summary .panel {margin:0}
+.ch-reset-summary h2 {margin:8px 0 0;font-size:32px}
+.ch-reset-counts {
+    display:grid;
+    grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));
+    gap:0 20px;
+    margin:16px 0;
+}
+.ch-reset-counts > div {
+    display:flex;
+    justify-content:space-between;
+    gap:10px;
+    border-bottom:1px solid #e0e2d7;
+    padding:12px 0;
+}
+.ch-reset-danger {border:1px solid #cd9a8e}
+.ch-reset-check {
+    display:flex;
+    align-items:flex-start;
+    gap:10px;
+    line-height:1.5;
+}
+.ch-reset-check input {width:auto;flex:none;margin:4px 0 0}
+.ch-reset-history {padding:12px 0;border-top:1px solid #e0e2d7}
+.ch-reset-history small {display:block;overflow-wrap:anywhere;margin-top:5px}

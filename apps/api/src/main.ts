@@ -9,6 +9,7 @@ import { Server } from 'socket.io';
 import { Redis } from 'ioredis';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
+import { previewReset, resetAllData, requireResetOwner } from './admin-reset';
 const db=new Pool({connectionString:process.env.DATABASE_URL}); const secret=process.env.JWT_SECRET!; const redis=new Redis({host:process.env.REDIS_HOST||'redis'}); let io:Server;
 const fail=(message:string,status=400):never=>{throw new HttpException(message,status)};
 const str=(x:unknown,max=500):string=>typeof x==='string'&&x.trim()&&x.length<=max?x.trim():fail('Invalid text');
@@ -1399,6 +1400,31 @@ async myDisputes(
     `,[u.community,u.id]);
 }
 
+
+@Get('admin/data-reset/preview')
+async adminDataResetPreview(@Headers('authorization') h:string){
+    const member=await disputeAdmin(h);
+    requireResetOwner(member);
+    return tx(c=>previewReset(c,member));
+}
+
+@Post('admin/data-reset')
+async adminDataReset(@Headers('authorization') h:string,@Body() body:unknown){
+    const member=await disputeAdmin(h);
+    requireResetOwner(member);
+    let result:Awaited<ReturnType<typeof resetAllData>>;
+    try{
+        result=await tx(c=>resetAllData(c,member,body));
+    }catch(error){
+        if(['55P03','40P01','57014','40001'].includes((error as any)?.code))
+            return fail('The database is busy. No data was reset. Load a new preview and try again.',409);
+        throw error;
+    }
+    // Notify every community only after the reset commits; deleted members
+    // are no longer authorized by user() or socket membership checks.
+    await Promise.all(result.communities.map(refreshCommunity));
+    return {id:result.id,counts:result.counts,backup_sha256:result.backup_sha256};
+}
 
 @Get('admin/marketplace/overdue-receipts')
 async adminOverdueMarketplaceReceipts(
@@ -5785,8 +5811,15 @@ async function deliverScopedRefresh(raw:string){
             socket.data.memberId
         );
 
+        if(!member){
+            // A deleted account needs a final identity check to clear its
+            // browser cache. The event contains no member data.
+            socket.emit('refresh');
+            socket.disconnect(true);
+            continue;
+        }
+
         if(
-            !member ||
             socket.data.expiresAt<=Date.now() ||
             member.community!==socket.data.community ||
             member.role!==socket.data.role

@@ -6377,6 +6377,203 @@ type CigHiveRefreshSession = {
     controller:AbortController;
 };
 
+function AdminDataManagement({
+    api,onReset
+}:{
+    api:MarketplaceApi;
+    onReset:()=>void;
+}){
+    const [preview,setPreview]=useState<any>(null);
+    const [loading,setLoading]=useState(false);
+    const [password,setPassword]=useState('');
+    const [confirmation,setConfirmation]=useState('');
+    const [acknowledged,setAcknowledged]=useState(false);
+    const [error,setError]=useState('');
+    const [result,setResult]=useState<any>(null);
+    const [working,setWorking]=useState(false);
+    const lock=useRef(false);
+    const mounted=useRef(true);
+
+    const load=useCallback(async()=>{
+        if(lock.current)return;
+        lock.current=true;
+        setLoading(true);
+        setError('');
+        setPreview(null);
+        setPassword('');
+        setConfirmation('');
+        setAcknowledged(false);
+        try{
+            const data=await api('/admin/data-reset/preview');
+            if(!data?.counts||typeof data.preview_token!=='string'||
+               data.confirmation!=='RESET ALL DATA'||!Array.isArray(data.history))
+                throw Error('Invalid reset preview.');
+            if(mounted.current)setPreview(data);
+        }catch(err){
+            if(mounted.current)setError(err instanceof Error?err.message:String(err));
+        }finally{
+            lock.current=false;
+            if(mounted.current)setLoading(false);
+        }
+    },[api]);
+
+    useEffect(()=>{
+        mounted.current=true;
+        void load();
+        return()=>{mounted.current=false};
+    },[load]);
+
+    async function reset(e:React.FormEvent<HTMLFormElement>){
+        e.preventDefault();
+        if(lock.current||!preview||confirmation!=='RESET ALL DATA'||
+           !acknowledged||!password)return;
+        lock.current=true;
+        setWorking(true);
+        setError('');
+        // Do not keep the password in any persistent browser state.
+        const currentPassword=password;
+        setPassword('');
+        try{
+            const data=await api('/admin/data-reset',{
+                preview_token:preview.preview_token,
+                confirmation,
+                password:currentPassword,
+                acknowledge_active:true
+            });
+            if(!data?.id||data.counts?.ordinary_users!==0)
+                throw Error('Reset outcome could not be verified. Refresh the preview; do not retry blindly.');
+            if(mounted.current)setResult(data);
+            onReset();
+        }catch(err){
+            if(mounted.current)setError(err instanceof Error?err.message:String(err));
+        }finally{
+            lock.current=false;
+            if(mounted.current){
+                // A fresh preview and new confirmation are mandatory before
+                // another destructive action, even after an uncertain error.
+                setPreview(null);
+                setWorking(false);
+                setConfirmation('');
+                setAcknowledged(false);
+            }
+        }
+    }
+
+    const counts=preview?.counts;
+    const rows:[string,string][]=[
+        ['ordinary_users','Ordinary user accounts'],
+        ['requests','Requests'],
+        ['listings','Listings'],
+        ['offers','Offers'],
+        ['marketplace_negotiations','Marketplace negotiations'],
+        ['exchanges','Transactions and exchanges'],
+        ['availability_reservations','Reservations'],
+        ['exchange_disputes','Disputes'],
+        ['exchange_extensions','Extensions'],
+        ['exchange_events','Exchange events'],
+        ['exchange_reminders','Exchange reminders'],
+        ['marketplace_negotiation_events','Negotiation events'],
+        ['match_notifications','Match notifications'],
+        ['notifications','Notifications'],
+        ['reliability','Reliability records']
+    ];
+    const total=counts?rows.reduce((sum,[key])=>sum+counts[key],0):0;
+
+    return <section className="ch-admin-dashboard">
+        <div className="ch-admin-heading">
+            <div>
+                <h1>Data management</h1>
+                <p>Preview and reset deployment-wide activity without changing the website or administrator accounts.</p>
+            </div>
+            <button className="secondary" disabled={loading||working}
+                onClick={()=>void load()}>
+                {loading?'Loading...':'Load reset preview'}
+            </button>
+        </div>
+
+        {error&&<p className="error" role="alert">{error}</p>}
+
+        {result&&<section className="panel" role="status">
+            <h2>Data reset completed</h2>
+            <p>Ordinary accounts and all activity records were removed. Administrator accounts and the database structure were retained.</p>
+            <p>Encrypted recovery snapshot: <code>{result.id}</code></p>
+            <small>Keep the deployment secret and database backup safe. Select Load reset preview to verify the new totals.</small>
+        </section>}
+
+        {counts&&<>
+            <div className="ch-reset-summary">
+                <article className="panel">
+                    <small>Ordinary accounts to delete</small>
+                    <h2>{counts.ordinary_users}</h2>
+                </article>
+                <article className="panel">
+                    <small>Requests and listings</small>
+                    <h2>{counts.requests+counts.listings}</h2>
+                </article>
+                <article className="panel">
+                    <small>Protected administrators</small>
+                    <h2>{counts.protected_admins}</h2>
+                </article>
+            </div>
+
+            <section className="panel">
+                <h2>Reset preview</h2>
+                <p>This reset applies to all communities, including admin-authored activity. Organization and community configuration, admin login credentials, migrations and triggers are preserved.</p>
+                <div className="ch-reset-counts">
+                    {rows.map(([key,label])=><div key={key}>
+                        <span>{label}</span><strong>{counts[key]}</strong>
+                    </div>)}
+                </div>
+                <div className="ch-dispute-warning">
+                    <strong>Active records: {counts.active_exchanges} exchanges, {counts.active_reservations} reservations.</strong>
+                    <p>Resetting records does not return physical resources, cancel external agreements or verify payments. Resolve real-world obligations first.</p>
+                </div>
+            </section>
+
+            {total>0?<form className="panel ch-reset-danger" onSubmit={reset}>
+                <h2>Reset all application data</h2>
+                <p>An encrypted recovery snapshot and administrative audit record are saved before the transaction commits. Deleted ordinary accounts will have to register again.</p>
+
+                <label className="ch-reset-check">
+                    <input type="checkbox" checked={acknowledged}
+                        disabled={working}
+                        onChange={e=>setAcknowledged(e.target.checked)} required/>
+                    <span>I understand the data will be erased and have resolved any real-world handovers or obligations.</span>
+                </label>
+
+                <label>Type RESET ALL DATA
+                    <input value={confirmation} disabled={working}
+                        onChange={e=>setConfirmation(e.target.value)}
+                        autoComplete="off" spellCheck={false} required/>
+                </label>
+                <label>Administrator password
+                    <input type="password" value={password} maxLength={128}
+                        autoComplete="current-password" disabled={working}
+                        onChange={e=>setPassword(e.target.value)} required/>
+                </label>
+                <small>The preview is valid for five minutes. A changed record count requires a new preview.</small>
+                <div className="action-row">
+                    <button type="submit" className="danger"
+                        disabled={working||!acknowledged||confirmation!=='RESET ALL DATA'||!password}>
+                        {working?'Backing up and resetting...':'Reset all data'}
+                    </button>
+                </div>
+            </form>:<section className="panel"><h2>No activity to reset</h2><p>All activity and ordinary account counts are zero.</p></section>}
+
+            <section className="panel">
+                <h2>Reset history</h2>
+                {preview.history.length===0?<p>No resets recorded.</p>:
+                    preview.history.map((entry:any)=><div key={entry.id} className="ch-reset-history">
+                        <strong>{new Date(entry.created_at).toLocaleString()}</strong>
+                        <small>Recovery snapshot: {entry.id}</small>
+                    </div>)
+                }
+            </section>
+        </>}
+    </section>;
+}
+
+
 export default function Home(){const [token,T]=useState(''),[me,M]=useState<any>(null),[tab,S]=useState('Home'),[error,E]=useState(''),[busy,B]=useState(false),[register,R]=useState(false),[requests,Q]=useState<any[]>([]),[listings,L]=useState<any[]>([]),[exchanges,X]=useState<any[]>([]),[notifications,N]=useState<any[]>([]),[demand,D]=useState<any[]>([]),[description,A]=useState(''),[parsed,P]=useState<any>(null),[selected,J]=useState(''),[offers,O]=useState<any[]>([]),[matches,H]=useState<any[]>([]),
     [availability,AV]=useState<any[]>([]),
     [myAvailability,MAV]=useState<any[]>([]),
@@ -6703,7 +6900,8 @@ const refresh=useCallback(async()=>{
         'Demand Radar':['/demand'],
         Profile:[],
         'Admin Disputes':[],
-        'Admin Marketplace':[]
+        'Admin Marketplace':[],
+        'Admin Data':[]
     };
 
     const setters:Record<string,(value:any)=>void>={
@@ -7136,7 +7334,7 @@ async function run(f:()=>Promise<any>){
 
 function data(e:React.FormEvent<HTMLFormElement>){e.preventDefault();return Object.fromEntries(new FormData(e.currentTarget)) as any}
 if(!token)return <main className="landing"><section><div className="brand">⬡ CigHive</div><span className="eyebrow">THE COMMUNITY EXCHANGE</span><h1>Good things<br/>are closer<br/>than you think.</h1><p>Don't search for who has it. Just ask — we'll find who can help.</p><div className="tag">Ask. Match. Exchange.</div></section><form className="panel auth" onSubmit={e=>{const d=data(e);void authenticate(d)}}><h2>{register?'Join your community':'Welcome back'}</h2>{register&&<><label>Name<input name="name" required/></label><label>Invitation code<input name="code" required/></label></>}<label>Email<input name="email" type="email" required/></label><label>Password<input name="password" type="password" required minLength={10}/></label><button disabled={busy}>{register?'Create account':'Sign in'}</button><button type="button" className="secondary" disabled={busy} onClick={()=>{E('');R(!register)}}>{register?'Already a member? Sign in':'New here? Join CigHive'}</button>{error&&<p role="alert">{error}</p>}</form></main>;
-return <div className="shell"><aside><div className="brand">⬡ CigHive</div><small>YOUR COMMUNITY</small>{['Home','Ask','Community','Marketplace','Availability','Reservations','Exchanges','Notifications','Demand Radar','Profile',...(me?.role==='ADMIN'?['Admin Disputes','Admin Marketplace']:[])].map(t=><button key={t} className={tab===t?'active':'nav'} onClick={()=>{S(t);J('');SAD('')}}>{t}{t==='Notifications'&&` (${notifications.filter(n=>!n.read_at).length})`}</button>)}<button className="nav" onClick={()=>{endAuthSession()}}>Sign out</button></aside><main className="content"><header><span className="eyebrow">ASK. MATCH. EXCHANGE.</span><span>{me?.name||'Loading…'}</span></header>{error&&<p className="error" role="alert">{error}</p>}{busy&&<p role="status">Working…</p>}
+return <div className="shell"><aside><div className="brand">⬡ CigHive</div><small>YOUR COMMUNITY</small>{['Home','Ask','Community','Marketplace','Availability','Reservations','Exchanges','Notifications','Demand Radar','Profile',...(me?.role==='ADMIN'?['Admin Disputes','Admin Marketplace','Admin Data']:[])].map(t=><button key={t} className={tab===t?'active':'nav'} onClick={()=>{S(t);J('');SAD('')}}>{t}{t==='Notifications'&&` (${notifications.filter(n=>!n.read_at).length})`}</button>)}<button className="nav" onClick={()=>{endAuthSession()}}>Sign out</button></aside><main className="content"><header><span className="eyebrow">ASK. MATCH. EXCHANGE.</span><span>{me?.name||'Loading…'}</span></header>{error&&<p className="error" role="alert">{error}</p>}{busy&&<p role="status">Working…</p>}
 {tab==='Home'&&<><div className="hero"><span className="eyebrow">NEIGHBOURS HELPING NEIGHBOURS</span><h1>What do you need today?</h1><p>From a charger to a textbook, your community might already have it.</p><button onClick={()=>S('Ask')}>Ask CigHive →</button></div><div className="stats">{[[requests.filter(r=>r.status==='OPEN').length,'Open requests'],[listings.length,'Available listings'],[exchanges.length,'Your exchanges']].map(([v,l])=><div className="panel" key={l}><h2>{v}</h2>{l}</div>)}</div></>}
 {tab==='Ask'&&<section className="panel"><h1>Ask CigHive</h1><label>Describe your need<textarea value={description} onChange={e=>{A(e.target.value);P(null)}} placeholder="I need a Type-C charger for two hours" maxLength={500}/></label><button disabled={busy||!description.trim()} onClick={()=>run(async()=>P(await api('/parse',{description})))}>Understand my request</button>{parsed&&<form onSubmit={e=>{const d=data(e);run(async()=>{await api('/requests',{description,item:d.item,intent:d.intent,hours:Number(d.hours),budget:d.budget===''?null:Number(d.budget)});P(null);A('');S('Community')})}}><p>Review interpretation · {parsed.source}</p><label>Item<input name="item" defaultValue={parsed.item} required/></label><label>Intent<select name="intent" defaultValue={parsed.intent}><option>BORROW</option><option>BUY</option></select></label><label>Hours<input name="hours" type="number" min="1" max="720" defaultValue={parsed.hours} required/></label><label>Budget (₹)<input name="budget" type="number" min="0" defaultValue={parsed.budget??''}/></label><button disabled={busy}>Publish request</button></form>}</section>}
 {tab==='Community'&&<><h1>Community requests</h1>{!requests.length&&<p>No requests yet. Be the first to ask.</p>}{requests.map(r=><article className="panel" key={r.id}><span className="pill">{r.intent} · {r.status}</span><h2>{r.item}</h2><p>{r.description}</p><small>{r.owner_name} · {r.hours} hours · {r.budget==null?'Flexible budget':'₹'+r.budget}</small>{r.owner!==me?.id&&r.status==='OPEN'&&<form onSubmit={e=>{const d=data(e);run(()=>api('/requests/'+r.id+'/offers',{note:d.note,price:Number(d.price)}))}}><label>Offer details<input name="note" required placeholder="I can help…"/></label><label>Price (₹)<input name="price" type="number" min="0" defaultValue="0" required/></label><button disabled={busy}>I can help</button></form>}{r.owner===me?.id&&<button className="secondary" onClick={()=>run(async()=>{J(r.id);O(await api('/requests/'+r.id+'/offers'));H(await api('/requests/'+r.id+'/matches'))})}>View offers & matches</button>}{selected===r.id&&<div><h3>Offers</h3>{offers.length===0&&<p>No offers yet.</p>}{offers.map(o=><div key={o.id}><p>{o.provider_name}: {o.note} · ₹{o.price} · {o.status}</p>{o.status==='OPEN'&&r.status==='OPEN'&&<button onClick={()=>run(async()=>{await api('/offers/'+o.id+'/accept',{});J('');S('Exchanges')})}>Accept offer</button>}</div>)}<h3>Matching listings</h3>{matches.length===0&&<p>No compatible listings found.</p>}{matches.map(m=>
@@ -7176,7 +7374,8 @@ return <div className="shell"><aside><div className="brand">⬡ CigHive</div><sm
 {(
     tab==='Marketplace'||
     tab==='Admin Marketplace'||
-    tab==='Admin Disputes'
+    tab==='Admin Disputes'||
+    tab==='Admin Data'
 )&&
     <section className="mp-sync-status">
 
@@ -7788,6 +7987,27 @@ return <div className="shell"><aside><div className="brand">⬡ CigHive</div><sm
 
 {tab==='Notifications'&&<><h1>Notifications</h1><button onClick={()=>run(()=>api('/notifications/read',{}))}>Mark all read</button>{notifications.map(n=><article className="panel" key={n.id}>{!n.read_at&&'● '}{n.message}<p><small>{new Date(n.created_at).toLocaleString()}</small></p></article>)}</>}
 {tab==='Demand Radar'&&<><h1>Demand Radar</h1><p>Observed requests over the last 30 days. No forecast is available.</p>{demand.map(d=><div className="panel" key={d.item}>{d.item} · {d.demand}<progress value={d.demand} max={Math.max(1,...demand.map(x=>x.demand))}/></div>)}</>}
+
+{tab==='Admin Data'&&me?.role==='ADMIN'&&
+    <AdminDataManagement
+        key={me.id+':'+me.community}
+        api={api}
+        onReset={()=>{
+            Q([]);L([]);X([]);N([]);D([]);
+            J('');O([]);H([]);AV([]);MAV([]);RS([]);
+            EE('');SP('');SAD('');P(null);A('');
+            MV(v=>v+1);
+            void refresh();
+        }}
+    />
+}
+{tab==='Admin Data'&&me?.role!=='ADMIN'&&
+    <section className="panel">
+        <h1>Access restricted</h1>
+        <p>Administrator access is required.</p>
+        <button onClick={()=>S('Home')}>Return home</button>
+    </section>
+}
 
 {tab==='Admin Marketplace'&&me?.role==='ADMIN'&&
     <MarketplaceAdminOverdue
