@@ -5636,7 +5636,50 @@ async matches(
 @Get('demand') async demand(@Headers('authorization') h:string){const u=await user(h);return q("SELECT lower(item) AS item,count(*)::int AS demand FROM requests WHERE community=$1 AND origin='COMMUNITY' AND created_at>now()-interval '30 days' GROUP BY lower(item) ORDER BY demand DESC LIMIT 20",[u.community])}
 }
 @Module({controllers:[Api]}) class AppModule{}
-async function main(){const app=await NestFactory.create(AppModule);app.use(helmet());app.use(rateLimit({windowMs:60000,limit:180}));app.enableCors({origin:['http://localhost:3000','http://127.0.0.1:3000']});SwaggerModule.setup('docs',app,SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('CigHive').setVersion('0.1').addBearerAuth().build()));io=new Server(app.getHttpServer(),{cors:{origin:['http://localhost:3000','http://127.0.0.1:3000']}});io.use(async(socket,next)=>{
+async function main(){const app=await NestFactory.create(AppModule);app.use(helmet());
+
+app.enableCors({
+    origin:[
+        'http://localhost:3000',
+        'http://127.0.0.1:3000'
+    ],
+    exposedHeaders:[
+        'Retry-After',
+        'RateLimit',
+        'RateLimit-Policy',
+        'RateLimit-Limit',
+        'RateLimit-Remaining',
+        'RateLimit-Reset',
+        'X-RateLimit-Limit',
+        'X-RateLimit-Remaining',
+        'X-RateLimit-Reset'
+    ],
+    maxAge:600
+});
+
+app.use(rateLimit({
+    windowMs:60000,
+    limit:180,
+    standardHeaders:'draft-7',
+    legacyHeaders:true,
+
+    skip:(req)=>req.method==='OPTIONS',
+
+    handler:(_req,res)=>{
+        console.warn(
+            '[RateLimit] Request allowance exhausted'
+        );
+
+        res.status(429).json({
+            statusCode:429,
+            error:'Too Many Requests',
+            message:
+                'Too many requests. Please wait before retrying.'
+        });
+    }
+}));
+
+SwaggerModule.setup('docs',app,SwaggerModule.createDocument(app,new DocumentBuilder().setTitle('CigHive').setVersion('0.1').addBearerAuth().build()));io=new Server(app.getHttpServer(),{cors:{origin:['http://localhost:3000','http://127.0.0.1:3000']}});io.use(async(socket,next)=>{
     try{
         const authToken=socket.handshake.auth?.token;
 
