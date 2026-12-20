@@ -10,6 +10,7 @@ import { Redis } from 'ioredis';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { previewReset, resetAllData, requireResetOwner } from './admin-reset';
+import { ONBOARDING, membership, memberships, createCommunity, joinCommunity, listInvites, createInvite, revokeInvite } from './communities';
 const db=new Pool({connectionString:process.env.DATABASE_URL}); const secret=process.env.JWT_SECRET!; const redis=new Redis({host:process.env.REDIS_HOST||'redis'}); let io:Server;
 const fail=(message:string,status=400):never=>{throw new HttpException(message,status)};
 const str=(x:unknown,max=500):string=>typeof x==='string'&&x.trim()&&x.length<=max?x.trim():fail('Invalid text');
@@ -106,7 +107,26 @@ async function tx<T>(
 
     return result;
 }
-async function user(h:string){try{const p=jwt.verify(h?.replace(/^Bearer /,''),secret,{algorithms:['HS256']}) as jwt.JwtPayload;const [u]=await q('SELECT id,name,"communityId" AS community,role FROM "User" WHERE id=$1',[p.sub]);if(u)return u}catch{}return fail('Unauthorized',401)}
+async function user(h:string,allowOnboarding=false){
+    let claims:jwt.JwtPayload;
+    try{claims=jwt.verify(h?.replace(/^Bearer /,''),secret,{algorithms:['HS256']}) as jwt.JwtPayload}
+    catch{return fail('Unauthorized',401)}
+    const [account]=await q('SELECT id,name,"communityId" AS default_community,role AS account_role FROM "User" WHERE id=$1',[claims.sub]);
+    if(!account)return fail('Unauthorized',401);
+    // A token binds a workspace. Switching issues a new token instead of
+    // changing the permissions of requests already in flight in another tab.
+    if(typeof claims.community!=='string')return fail('Please sign in again to select a community.',401);
+    const community=claims.community;
+    if(community===ONBOARDING){
+        if(!allowOnboarding)return fail('Create or join a community first.',403);
+        return {...account,community,role:'USER',community_name:'Community setup',membership_role:null,can_reset_data:false};
+    }
+    const m=await membership(db,account.id,community);
+    if(!m)return fail('Community access no longer authorized',401);
+    const role=['OWNER','ADMIN'].includes(m.role)?'ADMIN':'USER';
+    return {...account,community,role,community_name:m.name,membership_role:m.role,
+        can_reset_data:account.account_role==='ADMIN'&&account.id===process.env.DATA_RESET_ADMIN_ID};
+}
 
 async function disputeAdmin(h:string){
     const u=await user(h);
@@ -138,7 +158,7 @@ async function notify(
     }
 }
 
-function token(id:string){return jwt.sign({},secret,{subject:id,expiresIn:'2h',algorithm:'HS256'})}
+function token(id:string,community:string){return jwt.sign({community},secret,{subject:id,expiresIn:'2h',algorithm:'HS256'})}
 
 
 async function changeDisputeStatus(
@@ -742,9 +762,68 @@ function normalizedWords(text: string) {
 @Controller()
 class Api {
 @Get('health') async health(){await q('SELECT 1');await redis.ping();return {status:'ok'}}
-@Post('register') async register(@Body() b:any){const email=str(b.email,254).toLowerCase(),name=str(b.name,80),password=str(b.password,128);if(!/^\S+@\S+\.\S+$/.test(email)||password.length<10)fail('Valid email and password of at least 10 characters required');if(b.code!==process.env.COMMUNITY_JOIN_CODE)fail('Invalid community invitation',403);const salt=randomBytes(16).toString('hex');const hash=salt+':'+scryptSync(password,salt,64).toString('hex');const id=randomUUID();const rows=await q('INSERT INTO "User"(id,email,name,password,"communityId") VALUES($1,$2,$3,$4,$5) ON CONFLICT(email) DO NOTHING RETURNING id',[id,email,name,hash,'local']);if(!rows.length)fail('Email already registered',409);return {token:token(id)}}
-@Post('login') async login(@Body() b:any){const [u]=await q('SELECT * FROM "User" WHERE email=$1',[str(b.email,254).toLowerCase()]);if(!u)fail('Invalid credentials',401);const [salt,hash]=u.password.split(':');if(!timingSafeEqual(Buffer.from(hash,'hex'),scryptSync(str(b.password,128),salt,64)))fail('Invalid credentials',401);return {token:token(u.id)}}
-@Get('me') async me(@Headers('authorization') h:string){const u=await user(h);const [r]=await q('SELECT COALESCE(sum(points),0)::int AS points,count(*)::int AS events FROM reliability WHERE member=$1',[u.id]);return {...u,reliability:r}}
+@Post('register') async register(@Body() b:any){
+    const email=str(b.email,254).toLowerCase(),name=str(b.name,80),password=str(b.password,128);
+    if(!/^\S+@\S+\.\S+$/.test(email)||password.length<10)
+        fail('Valid email and password of at least 10 characters required');
+    const salt=randomBytes(16).toString('hex');
+    const hash=salt+':'+scryptSync(password,salt,64).toString('hex');
+    const id=randomUUID();
+    const rows=await q('INSERT INTO "User"(id,email,name,password,"communityId") VALUES($1,$2,$3,$4,$5) ON CONFLICT(email) DO NOTHING RETURNING id',[id,email,name,hash,ONBOARDING]);
+    if(!rows.length)fail('Email already registered',409);
+    return {token:token(id,ONBOARDING)};
+}
+@Post('login') async login(@Body() b:any){
+    const [u]=await q('SELECT * FROM "User" WHERE email=$1',[str(b.email,254).toLowerCase()]);
+    if(!u)fail('Invalid credentials',401);
+    const [salt,hash]=u.password.split(':');
+    if(!timingSafeEqual(Buffer.from(hash,'hex'),scryptSync(str(b.password,128),salt,64)))fail('Invalid credentials',401);
+    const chosen=await membership(db,u.id,u.communityId)?u.communityId:(await memberships(db,u.id))[0]?.id||ONBOARDING;
+    return {token:token(u.id,chosen)};
+}
+@Get('me') async me(@Headers('authorization') h:string){
+    const u=await user(h,true);
+    const [r]=await q('SELECT COALESCE(sum(rel.points),0)::int AS points,count(*)::int AS events FROM reliability rel JOIN exchanges e ON e.id=rel.exchange_id JOIN requests req ON req.id=e.request_id WHERE rel.member=$1 AND req.community=$2',[u.id,u.community]);
+    return {...u,reliability:r};
+}
+@Get('communities/mine') async myCommunities(@Headers('authorization') h:string){
+    const u=await user(h,true);
+    return memberships(db,u.id);
+}
+@Post('communities/create') async newCommunity(@Headers('authorization') h:string,@Body() b:any){
+    const u=await user(h,true);
+    const community=await tx(c=>createCommunity(c,u.id,b?.name));
+    return {community,token:token(u.id,community)};
+}
+@Post('communities/join') async redeemInvite(@Headers('authorization') h:string,@Body() b:any){
+    const u=await user(h,true);
+    const community=await tx(c=>joinCommunity(c,u.id,b?.code));
+    await refreshCommunity(community);
+    return {community,token:token(u.id,community)};
+}
+@Post('communities/switch') async switchCommunity(@Headers('authorization') h:string,@Body() b:any){
+    const u=await user(h,true);
+    const community=str(b?.community,200);
+    if(!await membership(db,u.id,community))fail('Community access denied',403);
+    await q('UPDATE "User" SET "communityId"=$1 WHERE id=$2',[community,u.id]);
+    return {community,token:token(u.id,community)};
+}
+@Get('communities/members') async communityMembers(@Headers('authorization') h:string){
+    const u=await user(h);
+    return q('SELECT u.id,u.name,CASE WHEN m.role=\'ADMIN\' AND u.role<>\'ADMIN\' THEN \'MEMBER\' ELSE m.role END AS role,m.joined_at FROM community_memberships m JOIN "User" u ON u.id=m.member_id WHERE m.community_id=$1 ORDER BY m.joined_at LIMIT 200',[u.community]);
+}
+@Get('communities/invites') async communityInvites(@Headers('authorization') h:string){
+    const u=await user(h);
+    return listInvites(db,u.id,u.community);
+}
+@Post('communities/invites') async generateCommunityInvite(@Headers('authorization') h:string,@Body() b:any){
+    const u=await user(h);
+    return tx(c=>createInvite(c,u.id,u.community,b?.days));
+}
+@Post('communities/invites/:id/revoke') async revokeCommunityInvite(@Headers('authorization') h:string,@Param('id') id:string){
+    const u=await user(h);
+    return tx(c=>revokeInvite(c,u.id,u.community,id));
+}
 @Post('parse') async parse(@Headers('authorization') h:string,@Body() b:any){await user(h);const description=str(b.description);try{const r=await fetch(process.env.AI_URL+'/parse',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({description}),signal:AbortSignal.timeout(12000)});if(r.ok){const x:any=await r.json();return {item:str(x.item,100),intent:x.intent==='BUY'?'BUY':'BORROW',hours:num(x.hours,1,720),budget:x.budget===null?null:num(x.budget),source:x.source}}}catch{}return {item:description.slice(0,100),intent:/buy|purchase|under ₹/i.test(description)?'BUY':'BORROW',hours:2,budget:null,source:'manual fallback'}}
 @Get('requests') async requests(@Headers('authorization') h:string){const u=await user(h);return q('SELECT r.id,r.community,r.owner,r.description,r.item,r.intent,r.budget,r.hours,r.status,r.created_at,u.name AS owner_name FROM requests r JOIN "User" u ON u.id=r.owner WHERE community=$1 AND r.origin=\'COMMUNITY\' ORDER BY created_at DESC LIMIT 100',[u.community])}
 @Post('requests') async create(@Headers('authorization') h:string,@Body() b:any){const u=await user(h);if(!['BORROW','BUY'].includes(b.intent))fail('Invalid intent');const id=randomUUID();await q('INSERT INTO requests(id,community,owner,description,item,intent,budget,hours) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[id,u.community,u.id,str(b.description),str(b.item,100),b.intent,b.budget==null?null:num(b.budget),num(b.hours,1,720)]);await refreshCommunity(u.community);return {id}}
@@ -2977,9 +3056,9 @@ async createMarketplaceNegotiation(
             fail('Listing changed. Refresh before submitting an offer',409);
 
         const [seller] = await q(`
-            SELECT id
-            FROM "User"
-            WHERE id=$1 AND "communityId"=$2
+            SELECT member_id AS id
+            FROM community_memberships
+            WHERE member_id=$1 AND community_id=$2
         `,[listing.owner,u.community],c);
 
         if (!seller)
@@ -3443,9 +3522,9 @@ async counterMarketplaceNegotiation(
 
         const [participants] = await q(`
             SELECT count(*)::int AS total
-            FROM "User"
-            WHERE id IN ($1,$2)
-              AND "communityId"=$3
+            FROM community_memberships
+            WHERE member_id IN ($1,$2)
+              AND community_id=$3
         `,[
             n.buyer_id,
             n.seller_id,
@@ -3808,10 +3887,10 @@ async acceptMarketplaceNegotiation(
             fail('Fixed-price listing price changed',409);
 
         const members=await q(`
-            SELECT id
-            FROM "User"
-            WHERE id IN ($1,$2)
-              AND "communityId"=$3
+            SELECT member_id AS id
+            FROM community_memberships
+            WHERE member_id IN ($1,$2)
+              AND community_id=$3
         `,[n.buyer_id,n.seller_id,u.community],c);
 
         if (members.length!==2)
@@ -5721,7 +5800,7 @@ SwaggerModule.setup('docs',app,SwaggerModule.createDocument(app,new DocumentBuil
         if(!claims.exp || !claims.sub)
             throw Error('Unauthorized');
 
-        const member=await user('Bearer '+authToken);
+        const member=await user('Bearer '+authToken,true);
 
         socket.data.memberId=member.id;
         socket.data.community=member.community;
@@ -5797,18 +5876,21 @@ async function deliverScopedRefresh(raw:string){
     ];
 
     const members=await q(
-        'SELECT id,"communityId" AS community,role FROM "User" WHERE id=ANY($1::text[])',
+        `SELECT m.member_id AS id,m.community_id AS community,
+            CASE WHEN m.role='OWNER' OR (m.role='ADMIN' AND u.role='ADMIN') THEN 'ADMIN' ELSE 'USER' END AS role
+          FROM community_memberships m JOIN "User" u ON u.id=m.member_id WHERE m.member_id=ANY($1::text[])
+          UNION ALL SELECT id,'__onboarding__','USER' FROM "User" WHERE id=ANY($1::text[])`,
         [ids]
     );
 
     const current=new Map(
-        members.map(member=>[member.id,member])
+        members.map(member=>[member.id+':'+member.community,member])
     );
 
     for(const socket of sockets){
 
         const member=current.get(
-            socket.data.memberId
+            socket.data.memberId+':'+socket.data.community
         );
 
         if(!member){

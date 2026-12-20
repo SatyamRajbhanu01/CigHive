@@ -33,21 +33,17 @@ jobs:
         run: |
           DB_PASSWORD=$(openssl rand -hex 24)
           JWT_KEY=$(openssl rand -hex 48)
-          JOIN_CODE=$(openssl rand -hex 16)
 
           echo "::add-mask::$DB_PASSWORD"
           echo "::add-mask::$JWT_KEY"
-          echo "::add-mask::$JOIN_CODE"
 
           {
             echo "POSTGRES_PASSWORD=$DB_PASSWORD"
             echo "JWT_SECRET=$JWT_KEY"
-            echo "COMMUNITY_JOIN_CODE=$JOIN_CODE"
             echo "AI_PROVIDER=offline"
             echo "OPENAI_API_KEY="
           } > .env
 
-          echo "COMMUNITY_JOIN_CODE=$JOIN_CODE" >> "$GITHUB_ENV"
 
       - name: Build application
         run: docker compose up --build -d

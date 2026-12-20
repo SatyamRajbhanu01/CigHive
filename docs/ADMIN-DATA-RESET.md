@@ -19,7 +19,8 @@ preview. The app never automatically retries a reset.
 
 The data reset deletes all activity (including administrator-authored activity)
 and all non-ADMIN users across all communities, not just the current community.
-It preserves every administrator record, organizations and community
+It also removes community invitation codes and ordinary memberships; administrator memberships and community definitions are retained.
+It preserves every platform administrator record, organizations and community
 configuration, database schema, migrations, triggers, code, and services.
 Ordinary users must register again. This is administrative data erasure, not a
 physical resource return or payment refund.
@@ -48,7 +49,7 @@ or activity, use the snapshot ID shown by the dashboard:
 docker compose exec -T api node scripts/restore-admin-reset.cjs SNAPSHOT_ID --confirm-empty-restore
 ```
 
-Restore requires the original encryption secret, matching migration set, and
+Restore requires the original encryption secret, matching migration set (including the multi-community migration for newer snapshots), and
 an empty activity database; all existing administrators must still be present.
 It restores removed records atomically, preserves administrator rows, and
 re-enables both marketplace transition triggers before commit. It never merges

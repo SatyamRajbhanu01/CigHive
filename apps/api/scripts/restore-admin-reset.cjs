@@ -5,7 +5,7 @@ const {gunzipSync}=require('zlib');
 const assert=require('node:assert/strict');
 
 const order=[
-    'User','requests','listings','offers','exchanges',
+    'User','community_memberships','community_invites','requests','listings','offers','exchanges',
     'marketplace_negotiations','marketplace_negotiation_events',
     'exchange_events','exchange_reminders','exchange_disputes',
     'exchange_extensions','reliability','availability_reservations',
@@ -20,7 +20,7 @@ async function restoreSnapshot(c,id,secret){
         await c.query("SET LOCAL lock_timeout='4000ms'");
         await c.query('LOCK TABLE '+order.map(ident).join(', ')+' IN ACCESS EXCLUSIVE MODE');
         for(const table of order){
-            const filter=table==='User'?" WHERE role IS DISTINCT FROM 'ADMIN'":'';
+            const filter=table==='User'?" WHERE role IS DISTINCT FROM 'ADMIN'":table==='community_memberships'?" WHERE member_id IN (SELECT id FROM public.\"User\" WHERE role IS DISTINCT FROM 'ADMIN')":'';
             const {rows:[r]}=await c.query('SELECT count(*)::int AS n FROM '+ident(table)+filter);
             assert.equal(r.n,0,'Restore requires empty activity and no ordinary accounts: '+table);
         }
@@ -60,7 +60,7 @@ async function restoreSnapshot(c,id,secret){
                 'INSERT INTO '+ident(table)+' SELECT * FROM jsonb_populate_recordset(NULL::'+ident(table)+',($1::jsonb->\'tables\'-> ($2::text)))',
                 [raw.toString('utf8'),table]
             );
-            const expected=table==='User'?backup.counts.ordinary_users:backup.counts[table];
+            const expected=table==='User'?backup.counts.ordinary_users:table==='community_memberships'?backup.counts.ordinary_memberships:backup.counts[table];
             assert.equal((result.rowCount??result.affectedRows),expected,'Unexpected restored row count: '+table);
         }
         for(const trigger of triggers)

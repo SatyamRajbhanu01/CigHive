@@ -7,6 +7,7 @@ import { HttpException } from '@nestjs/common';
 // Explicit inventory of all application activity tables in migrations 1–12.
 // Never use CASCADE, dynamic user-supplied identifiers, or database/schema drops.
 export const ACTIVITY_TABLES = [
+    'community_invites',
     'marketplace_negotiation_events',
     'marketplace_negotiations',
     'exchange_events',
@@ -26,7 +27,7 @@ export const ACTIVITY_TABLES = [
 const USER_TABLE = '"User"';
 const PRESERVED_TABLES = [
     'organizations', 'communities', 'User',
-    '_prisma_migrations', 'admin_data_resets'
+    '_prisma_migrations', 'admin_data_resets', 'community_memberships'
 ];
 const CONFIRMATION = 'RESET ALL DATA';
 const MAX_SNAPSHOT = 64 * 1024 * 1024;
@@ -61,6 +62,7 @@ export async function resetState(c:PoolClient){
                 WHERE role IS DISTINCT FROM 'ADMIN') AS ordinary_users,
             (SELECT count(*)::int FROM public."User"
                 WHERE role='ADMIN') AS protected_admins,
+            (SELECT count(*)::int FROM community_memberships m JOIN "User" u ON u.id=m.member_id WHERE u.role IS DISTINCT FROM 'ADMIN') AS ordinary_memberships,
             (SELECT count(*)::int FROM public.exchanges
                 WHERE status NOT IN ('COMPLETED','CANCELLED')) AS active_exchanges,
             (SELECT count(*)::int FROM public.availability_reservations
@@ -147,7 +149,7 @@ export async function resetAllData(
     // data, or rolls back both. A busy database fails safely.
     await c.query("SET LOCAL lock_timeout='4000ms'");
     await c.query("SET LOCAL statement_timeout='50s'");
-    await c.query(`LOCK TABLE public.${USER_TABLE}, ${ACTIVITY_TABLES.map(t=>'public.'+t).join(', ')} IN ACCESS EXCLUSIVE MODE`);
+    await c.query(`LOCK TABLE public.${USER_TABLE}, public.community_memberships, ${ACTIVITY_TABLES.map(t=>'public.'+t).join(', ')} IN ACCESS EXCLUSIVE MODE`);
 
     await validateSchema(c);
     const {rows:[actor]}=await c.query(
@@ -179,9 +181,10 @@ export async function resetAllData(
     `);
     const parts:string[]=[];
     let size=0;
-    for(const table of [...ACTIVITY_TABLES,'User'] as const){
+    for(const table of [...ACTIVITY_TABLES,'User','community_memberships'] as const){
         const ident=table==='User'?USER_TABLE:table;
-        const filter=table==='User'?" WHERE role IS DISTINCT FROM 'ADMIN'":'';
+        const filter=table==='User'?" WHERE role IS DISTINCT FROM 'ADMIN'":
+            table==='community_memberships'?" WHERE EXISTS (SELECT 1 FROM public.\"User\" u WHERE u.id=t.member_id AND u.role IS DISTINCT FROM 'ADMIN')":'';
         // Keep PostgreSQL's JSON representation intact, including vectors,
         // timestamps and numeric values. No snapshot is exposed over HTTP.
         const {rows:[row]}=await c.query(`
@@ -218,7 +221,7 @@ export async function resetAllData(
     await c.query('DELETE FROM public."User" WHERE role IS DISTINCT FROM \'ADMIN\'');
     const after=await resetState(c);
     if(ACTIVITY_TABLES.some(table=>after[table]!==0)||
-        after.ordinary_users!==0||after.protected_admins!==counts.protected_admins)
+        after.ordinary_users!==0||after.ordinary_memberships!==0||after.protected_admins!==counts.protected_admins)
         return resetFail('Post-reset integrity verification failed. Changes rolled back.',409);
 
     const {rows:communities}=await c.query('SELECT id FROM public.communities');

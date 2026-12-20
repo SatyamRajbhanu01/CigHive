@@ -37,7 +37,6 @@ services:
     environment:
       DATABASE_URL: postgresql://cighive:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be configured}@db:5432/cighive
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be configured}
-      COMMUNITY_JOIN_CODE: ${COMMUNITY_JOIN_CODE:?COMMUNITY_JOIN_CODE must be configured}
       DATA_RESET_ADMIN_ID: ${DATA_RESET_ADMIN_ID:-}
       AI_URL: http://ai:8000
       REDIS_HOST: redis

@@ -31,11 +31,13 @@ function check(label,value){assert.ok(value,label);console.log('PASS:',label);pa
             await db.exec(readFileSync(dir+'/'+migration+'/migration.sql','utf8'));
             await db.query('INSERT INTO "_prisma_migrations" VALUES($1,now(),NULL)',[migration]);
         }
-        check('All 13 migrations applied in memory',migrations.length===13);
+        check('All 14 migrations applied in memory',migrations.length===14);
         for(const [id,role] of [['admin-owner','ADMIN'],['other-admin','ADMIN'],['seller','USER'],['buyer','USER']]){
             await db.query('INSERT INTO "User"(id,email,name,password,"communityId",role) VALUES($1,$2,$1,$3,\'local\',$4)',[id,id+'@example.test',hashed,role]);
         }
         await db.exec(`
+            INSERT INTO community_memberships(community_id,member_id,role)
+            SELECT "communityId",id,CASE WHEN role='ADMIN' THEN 'ADMIN' ELSE 'MEMBER' END FROM "User";
             INSERT INTO requests(id,community,owner,description,item,intent,hours)
             VALUES('borrow','local','buyer','QA','Charger','BORROW',1);
             INSERT INTO offers(id,request_id,provider,note,price)
@@ -52,6 +54,8 @@ function check(label,value){assert.ok(value,label);console.log('PASS:',label);pa
             INSERT INTO marketplace_negotiation_events(id,negotiation_id,actor_id,action,new_status,revision)
             VALUES('event','neg','buyer','ACCEPTED','ACCEPTED',1);
             INSERT INTO notifications(id,recipient,message) VALUES('note','admin-owner','QA');
+            INSERT INTO community_invites(id,community_id,created_by,code_hash,expires_at)
+            VALUES('invite','local','admin-owner',repeat('a',64),now()+interval '1 day');
         `);
         check('Fixture purchase reserved inventory',
             (await db.query("SELECT status FROM listings WHERE id='sale'")).rows[0].status==='RESERVED');
@@ -78,6 +82,7 @@ function check(label,value){assert.ok(value,label);console.log('PASS:',label);pa
         check('All activity tables and ordinary users cleared',
             done.counts.ordinary_users===0&&reset.ACTIVITY_TABLES.every(t=>done.counts[t]===0));
         check('Two admins retained',done.counts.protected_admins===2);
+        check('Administrator memberships survive while ordinary memberships are erased',(await db.query('SELECT count(*)::int n FROM community_memberships')).rows[0].n===2&&done.counts.ordinary_memberships===0&&done.counts.community_invites===0);
         const {rows:admins}=await db.query('SELECT id,password FROM "User" ORDER BY id');
         check('Administrator hashes unchanged',admins.length===2&&admins.every(a=>a.password===hashed));
         const {rows:triggers}=await db.query("SELECT tgname,tgenabled FROM pg_trigger WHERE NOT tgisinternal AND tgrelid='exchanges'::regclass");
@@ -90,7 +95,7 @@ function check(label,value){assert.ok(value,label);console.log('PASS:',label);pa
         check('Encrypted backup decrypts and checksum matches',createHash('sha256').update(raw).digest('hex')===backup.backup_sha256);
         const restored=JSON.parse(raw.toString('utf8'));
         check('Backup contains removed data and no admin credentials',restored.tables.User.length===2&&restored.tables.exchanges.length===1&&restored.tables.User.every(u=>u.role!=='ADMIN'));
-        check('Schema and all migrations preserved',(await db.query('SELECT count(*)::int n FROM "_prisma_migrations"')).rows[0].n===13);
+        check('Schema and all migrations preserved',(await db.query('SELECT count(*)::int n FROM "_prisma_migrations"')).rows[0].n===14);
         const clean=await reset.previewReset(db,owner);
         await assert.rejects(()=>transact({...payload,preview_token:clean.preview_token}),/no activity/);
         check('Repeat reset cannot create empty backup',true);

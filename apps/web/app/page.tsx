@@ -1,5 +1,6 @@
 'use client';
 import {useEffect,useState,useCallback,useRef} from 'react';import {io} from 'socket.io-client';
+import {HiveBrand,HiveIcon,HiveMotif,HiveNavigation,HiveHeader,HiveHome,MarketplaceCategoryIcon} from './appearance';
 const base='http://localhost:4000';
 
 
@@ -2360,14 +2361,7 @@ function MarketplaceDiscovery({
         <section className="mp-discovery">
             <div className="mp-heading">
                 <div>
-                    <span className="eyebrow">
-                        YOUR COMMUNITY MARKETPLACE
-                    </span>
                     <h2>Explore marketplace</h2>
-                    <p className="ch-muted">
-                        Discover resources for sale and
-                        items wanted by your community.
-                    </p>
                 </div>
 
                 <button
@@ -2635,9 +2629,10 @@ function MarketplaceDiscovery({
                                 }
                             </div>
 
-                            <small className="eyebrow">
-                                {marketplaceLabel(l.category)}
-                            </small>
+                            <div className="hive-listing-category">
+                                <MarketplaceCategoryIcon category={l.category}/>
+                                <small className="eyebrow">{marketplaceLabel(l.category)}</small>
+                            </div>
 
                             <h3>{l.item}</h3>
 
@@ -3184,9 +3179,10 @@ function MarketplaceMyListings({
                                 </span>
                             </div>
 
-                            <small className="eyebrow">
-                                {marketplaceLabel(l.category)}
-                            </small>
+                            <div className="hive-listing-category">
+                                <MarketplaceCategoryIcon category={l.category}/>
+                                <small className="eyebrow">{marketplaceLabel(l.category)}</small>
+                            </div>
 
                             <h3>{l.item}</h3>
 
@@ -6462,6 +6458,8 @@ function AdminDataManagement({
     const counts=preview?.counts;
     const rows:[string,string][]=[
         ['ordinary_users','Ordinary user accounts'],
+        ['ordinary_memberships','Ordinary community memberships'],
+        ['community_invites','Community invitations'],
         ['requests','Requests'],
         ['listings','Listings'],
         ['offers','Offers'],
@@ -6574,6 +6572,132 @@ function AdminDataManagement({
 }
 
 
+function CommunityWorkspace({
+    api,member,onSwitch
+}:{api:MarketplaceApi;member:any;onSwitch:(token:string)=>void}){
+    const [communities,setCommunities]=useState<any[]>([]);
+    const [members,setMembers]=useState<any[]>([]);
+    const [invites,setInvites]=useState<any[]>([]);
+    const [name,setName]=useState('');
+    const [code,setCode]=useState('');
+    const [days,setDays]=useState('7');
+    const [issued,setIssued]=useState('');
+    const [message,setMessage]=useState('');
+    const [error,setError]=useState('');
+    const [busy,setBusy]=useState(false);
+    const [loading,setLoading]=useState(true);
+    const lock=useRef(false);
+    const onboarding=member.community==='__onboarding__';
+    const manager=['OWNER','ADMIN'].includes(member.membership_role);
+
+    const load=useCallback(async()=>{
+        setLoading(true);
+        setError('');
+        try{
+            const next=await api('/communities/mine');
+            if(!Array.isArray(next))throw Error('Invalid community list');
+            setCommunities(next);
+            if(!onboarding){
+                const people=await api('/communities/members');
+                if(!Array.isArray(people))throw Error('Invalid member list');
+                setMembers(people);
+                if(manager){
+                    const records=await api('/communities/invites');
+                    if(!Array.isArray(records))throw Error('Invalid invitation list');
+                    setInvites(records);
+                }
+            }
+        }catch(e){setError(e instanceof Error?e.message:String(e))}
+        finally{setLoading(false)}
+    },[api,onboarding,manager]);
+    useEffect(()=>{void load()},[load]);
+
+    async function act(path:string,payload:any,switching=false){
+        if(lock.current)return;
+        lock.current=true;setBusy(true);setError('');setMessage('');
+        try{
+            const result=await api(path,payload);
+            if(switching){
+                if(typeof result?.token!=='string'||!result.token)throw Error('Invalid community session');
+                onSwitch(result.token);
+            }else{
+                if(typeof result?.code==='string'){
+                    setIssued(result.code);
+                    setMessage('Invitation created. Copy the code now; it is displayed only once.');
+                }else{
+                    setIssued('');
+                    setMessage('Invitation revoked.');
+                }
+                await load();
+            }
+        }catch(e){setError(e instanceof Error?e.message:String(e))}
+        finally{lock.current=false;setBusy(false)}
+    }
+    return <section className="ch-community-workspace">
+        <div className="ch-admin-heading">
+            <div><h1>{onboarding?'Find your community':'My communities'}</h1>
+                <p>{onboarding?'Create a private community or join with an invitation from an existing member.':'Create, join and switch between your private communities.'}</p></div>
+            <button className="secondary" disabled={busy||loading} onClick={()=>void load()}>Refresh communities</button>
+        </div>
+        {error&&<p className="error" role="alert">{error}</p>}
+        {message&&<p role="status">{message}</p>}
+        {loading&&<p role="status">Loading communities...</p>}
+        <div className="ch-community-forms">
+            <form className="panel" onSubmit={e=>{e.preventDefault();void act('/communities/create',{name},true)}}>
+                <h2>Create a community</h2>
+                <label>Community name<input value={name} onChange={e=>setName(e.target.value)} placeholder="e.g. Campus engineering club" maxLength={80} required disabled={busy}/></label>
+                <button type="submit" disabled={busy||!name.trim()}>Create community</button>
+            </form>
+            <form className="panel" onSubmit={e=>{e.preventDefault();void act('/communities/join',{code},true)}}>
+                <h2>Join a community</h2>
+                <label>Community invitation code<input value={code} onChange={e=>setCode(e.target.value)} placeholder="Enter the code from your invite" maxLength={40} autoComplete="off" required disabled={busy}/></label>
+                <button type="submit" disabled={busy||!code.trim()}>Join community</button>
+            </form>
+        </div>
+        <section className="panel">
+            <h2>Switch community</h2>
+            {!loading&&!communities.length&&<p>You're not a member of a community yet.</p>}
+            {communities.map(c=><div className="ch-community-row" key={c.id}>
+                <div><strong>{c.name}</strong><p>{c.role==='OWNER'?'Owner':c.role==='ADMIN'?'Administrator':'Member'} · {c.member_count} members</p></div>
+                <button className="secondary" disabled={busy||c.id===member.community}
+                    onClick={()=>void act('/communities/switch',{community:c.id},true)}>
+                    {c.id===member.community?'Current community':'Switch'}
+                </button>
+            </div>)}
+        </section>
+        {!onboarding&&<section className="panel">
+            <h2>{member.community_name} members</h2>
+            <small>Showing up to 200 members of the selected community.</small>
+            {members.map(m=><div className="ch-community-row" key={m.id}><strong>{m.name}{m.id===member.id?' (you)':''}</strong><span>{m.role==='OWNER'?'Owner':m.role==='ADMIN'?'Administrator':'Member'}</span></div>)}
+        </section>}
+        {!onboarding&&manager&&<section className="panel">
+            <h2>Invite people to {member.community_name}</h2>
+            <p>Share a code privately. Friends create an account without a code, then enter it in My communities.</p>
+            <form onSubmit={e=>{e.preventDefault();void act('/communities/invites',{days:Number(days)})}}>
+                <label>Invitation validity<select value={days} onChange={e=>setDays(e.target.value)} disabled={busy}>
+                    <option value="1">1 day</option><option value="7">7 days</option><option value="30">30 days</option>
+                </select></label>
+                <button type="submit" disabled={busy||loading}>Generate invitation code</button>
+            </form>
+            {issued&&<div className="ch-community-code">
+                <label>New invitation code<input readOnly value={issued} onFocus={e=>e.target.select()}/></label>
+                <button className="secondary" onClick={async()=>{try{await navigator.clipboard.writeText(issued);setMessage('Code copied.')}catch{setMessage('Select and copy the code manually.')}}}>Copy code</button>
+                <button className="secondary" onClick={()=>setIssued('')}>Hide code</button>
+            </div>}
+            <h3>Recent invitations</h3>
+            {!invites.length&&<p>No invitations issued.</p>}
+            {invites.map(i=>{
+                const active=!i.revoked_at&&new Date(i.expires_at).getTime()>Date.now();
+                return <div className="ch-community-row" key={i.id}>
+                    <div><strong>{active?'Active':i.revoked_at?'Revoked':'Expired'}</strong><p>{i.uses} uses · Expires {new Date(i.expires_at).toLocaleString()}</p></div>
+                    {active&&<button className="danger" disabled={busy} onClick={()=>{if(window.confirm('Revoke this code? Existing members will remain.'))void act('/communities/invites/'+i.id+'/revoke',{})}}>Revoke code</button>}
+                </div>
+            })}
+        </section>}
+    </section>;
+}
+
+
 export default function Home(){const [token,T]=useState(''),[me,M]=useState<any>(null),[tab,S]=useState('Home'),[error,E]=useState(''),[busy,B]=useState(false),[register,R]=useState(false),[requests,Q]=useState<any[]>([]),[listings,L]=useState<any[]>([]),[exchanges,X]=useState<any[]>([]),[notifications,N]=useState<any[]>([]),[demand,D]=useState<any[]>([]),[description,A]=useState(''),[parsed,P]=useState<any>(null),[selected,J]=useState(''),[offers,O]=useState<any[]>([]),[matches,H]=useState<any[]>([]),
     [availability,AV]=useState<any[]>([]),
     [myAvailability,MAV]=useState<any[]>([]),
@@ -6612,6 +6736,9 @@ const cooldownRef=useRef({
 
 const activeTabRef=useRef(tab);
 activeTabRef.current=tab;
+
+// Keep each top-level workspace heading in view after navigation.
+useEffect(()=>{window.scrollTo(0,0)},[tab]);
 
 
 const api=useCallback(async(
@@ -6901,7 +7028,8 @@ const refresh=useCallback(async()=>{
         Profile:[],
         'Admin Disputes':[],
         'Admin Marketplace':[],
-        'Admin Data':[]
+        'Admin Data':[],
+        'My Communities':[]
     };
 
     const setters:Record<string,(value:any)=>void>={
@@ -6926,8 +7054,9 @@ const refresh=useCallback(async()=>{
 
             const paths=Array.from(new Set([
                 '/me',
-                '/notifications',
-                ...(dashboardPaths[currentTab]||[])
+                ...(identityRef.current&&identityRef.current.community!=='__onboarding__'
+                    ?['/notifications',...(dashboardPaths[currentTab]||[])]
+                    :[])
             ]));
 
             if(
@@ -7021,6 +7150,9 @@ const refresh=useCallback(async()=>{
                     community:identity.community,
                     role:identity.role
                 };
+
+                // The first refresh loads identity before reading any workspace data.
+                if(!previous&&identity.community!=='__onboarding__')session.pending=true;
 
                 results.forEach((result,index)=>{
 
@@ -7332,11 +7464,61 @@ async function run(f:()=>Promise<any>){
     }
 }
 
+function changeCommunitySession(nextToken:string){
+    if(nextToken===token){void refresh();return;}
+    endAuthSession();
+    S('My Communities');
+    T(nextToken);
+}
+
 function data(e:React.FormEvent<HTMLFormElement>){e.preventDefault();return Object.fromEntries(new FormData(e.currentTarget)) as any}
-if(!token)return <main className="landing"><section><div className="brand">⬡ CigHive</div><span className="eyebrow">THE COMMUNITY EXCHANGE</span><h1>Good things<br/>are closer<br/>than you think.</h1><p>Don't search for who has it. Just ask — we'll find who can help.</p><div className="tag">Ask. Match. Exchange.</div></section><form className="panel auth" onSubmit={e=>{const d=data(e);void authenticate(d)}}><h2>{register?'Join your community':'Welcome back'}</h2>{register&&<><label>Name<input name="name" required/></label><label>Invitation code<input name="code" required/></label></>}<label>Email<input name="email" type="email" required/></label><label>Password<input name="password" type="password" required minLength={10}/></label><button disabled={busy}>{register?'Create account':'Sign in'}</button><button type="button" className="secondary" disabled={busy} onClick={()=>{E('');R(!register)}}>{register?'Already a member? Sign in':'New here? Join CigHive'}</button>{error&&<p role="alert">{error}</p>}</form></main>;
-return <div className="shell"><aside><div className="brand">⬡ CigHive</div><small>YOUR COMMUNITY</small>{['Home','Ask','Community','Marketplace','Availability','Reservations','Exchanges','Notifications','Demand Radar','Profile',...(me?.role==='ADMIN'?['Admin Disputes','Admin Marketplace','Admin Data']:[])].map(t=><button key={t} className={tab===t?'active':'nav'} onClick={()=>{S(t);J('');SAD('')}}>{t}{t==='Notifications'&&` (${notifications.filter(n=>!n.read_at).length})`}</button>)}<button className="nav" onClick={()=>{endAuthSession()}}>Sign out</button></aside><main className="content"><header><span className="eyebrow">ASK. MATCH. EXCHANGE.</span><span>{me?.name||'Loading…'}</span></header>{error&&<p className="error" role="alert">{error}</p>}{busy&&<p role="status">Working…</p>}
-{tab==='Home'&&<><div className="hero"><span className="eyebrow">NEIGHBOURS HELPING NEIGHBOURS</span><h1>What do you need today?</h1><p>From a charger to a textbook, your community might already have it.</p><button onClick={()=>S('Ask')}>Ask CigHive →</button></div><div className="stats">{[[requests.filter(r=>r.status==='OPEN').length,'Open requests'],[listings.length,'Available listings'],[exchanges.length,'Your exchanges']].map(([v,l])=><div className="panel" key={l}><h2>{v}</h2>{l}</div>)}</div></>}
-{tab==='Ask'&&<section className="panel"><h1>Ask CigHive</h1><label>Describe your need<textarea value={description} onChange={e=>{A(e.target.value);P(null)}} placeholder="I need a Type-C charger for two hours" maxLength={500}/></label><button disabled={busy||!description.trim()} onClick={()=>run(async()=>P(await api('/parse',{description})))}>Understand my request</button>{parsed&&<form onSubmit={e=>{const d=data(e);run(async()=>{await api('/requests',{description,item:d.item,intent:d.intent,hours:Number(d.hours),budget:d.budget===''?null:Number(d.budget)});P(null);A('');S('Community')})}}><p>Review interpretation · {parsed.source}</p><label>Item<input name="item" defaultValue={parsed.item} required/></label><label>Intent<select name="intent" defaultValue={parsed.intent}><option>BORROW</option><option>BUY</option></select></label><label>Hours<input name="hours" type="number" min="1" max="720" defaultValue={parsed.hours} required/></label><label>Budget (₹)<input name="budget" type="number" min="0" defaultValue={parsed.budget??''}/></label><button disabled={busy}>Publish request</button></form>}</section>}
+if(!token)return <main className="landing">
+    <section className="hive-landing-intro">
+        <HiveBrand/>
+        <div className="hive-landing-copy">
+            <h1>Good things<br/>are closer<br/>than you think.</h1>
+            <p>Don't search for who has it. Just ask — we'll find who can help.</p>
+            <span className="tag">Ask. Match. Exchange.</span>
+        </div>
+        <HiveMotif/>
+    </section>
+    <section className="hive-auth-area">
+        <form className="panel auth" onSubmit={e=>{const d=data(e);void authenticate(d)}}>
+            <h2>{register?'Create your account':'Welcome back'}</h2>
+            <p className="ch-muted">{register?'Create or join a private community after signing up.':'Sign in to your CigHive account.'}</p>
+            {register&&<label>Name<input name="name" autoComplete="name" placeholder="Your name" required/></label>}
+            <label>Email<input name="email" type="email" autoComplete="email" placeholder="you@example.com" required/></label>
+            <label>Password<input name="password" type="password" autoComplete={register?'new-password':'current-password'} placeholder="Enter your password" required minLength={10}/></label>
+            {register&&<small>Use at least 10 characters.</small>}
+            {error&&<p className="error" role="alert">{error}</p>}
+            <button type="submit" disabled={busy}>{busy?'Please wait…':register?'Create account':'Sign in'} <HiveIcon name="Arrow"/></button>
+            <div className="hive-auth-switch">
+                <button type="button" className="hive-text-button" disabled={busy} onClick={()=>{E('');R(!register)}}>{register?'Already a member? Sign in':'New here? Join CigHive'}</button>
+            </div>
+        </form>
+    </section>
+</main>;
+if(!me||me.community==='__onboarding__')return <main className="ch-community-onboarding">
+    <header><HiveBrand/><button className="secondary" onClick={()=>endAuthSession()}>Sign out</button></header>
+    {error&&<p className="error" role="alert">{error}</p>}
+    {!me?<p role="status">Loading your account...</p>:
+        <CommunityWorkspace key={me.id+':'+me.community} api={api} member={me} onSwitch={changeCommunitySession}/>}
+</main>;
+return <div className="shell">
+    <HiveNavigation member={me} tab={tab} unread={notifications.filter(n=>!n.read_at).length}
+        onNavigate={t=>{S(t);J('');SAD('')}} onSignOut={()=>endAuthSession()}/>
+    <main className="content">
+        <HiveHeader member={me} tab={tab} status={syncStatus} socketConnected={socketConnected}/>
+        {error&&<p className="error" role="alert">{error}</p>}
+        {busy&&<p className="hive-working" role="status">Working…</p>}
+{tab==='My Communities'&&<CommunityWorkspace key={me.id+':'+me.community} api={api} member={me} onSwitch={changeCommunitySession}/>}
+{tab==='Home'&&<HiveHome member={me} requests={requests} listings={listings} exchanges={exchanges} busy={busy}
+    onAsk={()=>S('Ask')} onCommunity={()=>S('Community')}
+    onMarketplace={()=>{MT('Explore');S('Marketplace')}}
+    onPublish={()=>{LK('SALE');MT('Publish');S('Marketplace')}}
+    onAvailability={()=>{LK('AVAILABLE');MT('Publish');S('Marketplace')}}
+    onCommunities={()=>S('My Communities')}/>}
+{tab==='Ask'&&<section className="panel hive-ask-panel"><h1>Ask CigHive</h1><label>Describe your need<textarea value={description} onChange={e=>{A(e.target.value);P(null)}} placeholder="I need a Type-C charger for two hours" maxLength={500}/></label><button disabled={busy||!description.trim()} onClick={()=>run(async()=>P(await api('/parse',{description})))}>Understand my request</button>{parsed&&<form onSubmit={e=>{const d=data(e);run(async()=>{await api('/requests',{description,item:d.item,intent:d.intent,hours:Number(d.hours),budget:d.budget===''?null:Number(d.budget)});P(null);A('');S('Community')})}}><p>Review interpretation · {parsed.source}</p><label>Item<input name="item" defaultValue={parsed.item} required/></label><label>Intent<select name="intent" defaultValue={parsed.intent}><option>BORROW</option><option>BUY</option></select></label><label>Hours<input name="hours" type="number" min="1" max="720" defaultValue={parsed.hours} required/></label><label>Budget (₹)<input name="budget" type="number" min="0" defaultValue={parsed.budget??''}/></label><button disabled={busy}>Publish request</button></form>}</section>}
 {tab==='Community'&&<><h1>Community requests</h1>{!requests.length&&<p>No requests yet. Be the first to ask.</p>}{requests.map(r=><article className="panel" key={r.id}><span className="pill">{r.intent} · {r.status}</span><h2>{r.item}</h2><p>{r.description}</p><small>{r.owner_name} · {r.hours} hours · {r.budget==null?'Flexible budget':'₹'+r.budget}</small>{r.owner!==me?.id&&r.status==='OPEN'&&<form onSubmit={e=>{const d=data(e);run(()=>api('/requests/'+r.id+'/offers',{note:d.note,price:Number(d.price)}))}}><label>Offer details<input name="note" required placeholder="I can help…"/></label><label>Price (₹)<input name="price" type="number" min="0" defaultValue="0" required/></label><button disabled={busy}>I can help</button></form>}{r.owner===me?.id&&<button className="secondary" onClick={()=>run(async()=>{J(r.id);O(await api('/requests/'+r.id+'/offers'));H(await api('/requests/'+r.id+'/matches'))})}>View offers & matches</button>}{selected===r.id&&<div><h3>Offers</h3>{offers.length===0&&<p>No offers yet.</p>}{offers.map(o=><div key={o.id}><p>{o.provider_name}: {o.note} · ₹{o.price} · {o.status}</p>{o.status==='OPEN'&&r.status==='OPEN'&&<button onClick={()=>run(async()=>{await api('/offers/'+o.id+'/accept',{});J('');S('Exchanges')})}>Accept offer</button>}</div>)}<h3>Matching listings</h3>{matches.length===0&&<p>No compatible listings found.</p>}{matches.map(m=>
         <div className="match-card" key={m.id}>
             <span className="pill">
@@ -7423,9 +7605,6 @@ return <div className="shell"><aside><div className="brand">⬡ CigHive</div><sm
 {tab==='Marketplace'&&<>
     <div className="mp-heading">
         <div>
-            <span className="eyebrow">
-                BUY. SELL. SHARE.
-            </span>
             <h1>Marketplace</h1>
             <p>
                 Discover and exchange resources
@@ -7985,10 +8164,10 @@ return <div className="shell"><aside><div className="brand">⬡ CigHive</div><sm
     })}
 </>}
 
-{tab==='Notifications'&&<><h1>Notifications</h1><button onClick={()=>run(()=>api('/notifications/read',{}))}>Mark all read</button>{notifications.map(n=><article className="panel" key={n.id}>{!n.read_at&&'● '}{n.message}<p><small>{new Date(n.created_at).toLocaleString()}</small></p></article>)}</>}
+{tab==='Notifications'&&<><h1>Notifications</h1><p>Account notifications across all your communities.</p><button onClick={()=>run(()=>api('/notifications/read',{}))}>Mark all read</button>{notifications.map(n=><article className="panel" key={n.id}>{!n.read_at&&'● '}{n.message}<p><small>{new Date(n.created_at).toLocaleString()}</small></p></article>)}</>}
 {tab==='Demand Radar'&&<><h1>Demand Radar</h1><p>Observed requests over the last 30 days. No forecast is available.</p>{demand.map(d=><div className="panel" key={d.item}>{d.item} · {d.demand}<progress value={d.demand} max={Math.max(1,...demand.map(x=>x.demand))}/></div>)}</>}
 
-{tab==='Admin Data'&&me?.role==='ADMIN'&&
+{tab==='Admin Data'&&me?.role==='ADMIN'&&me?.can_reset_data&&
     <AdminDataManagement
         key={me.id+':'+me.community}
         api={api}
@@ -8001,7 +8180,7 @@ return <div className="shell"><aside><div className="brand">⬡ CigHive</div><sm
         }}
     />
 }
-{tab==='Admin Data'&&me?.role!=='ADMIN'&&
+{tab==='Admin Data'&&(!me?.can_reset_data||me?.role!=='ADMIN')&&
     <section className="panel">
         <h1>Access restricted</h1>
         <p>Administrator access is required.</p>
@@ -8052,5 +8231,5 @@ return <div className="shell"><aside><div className="brand">⬡ CigHive</div><sm
     </section>
 }
 
-{tab==='Profile'&&<section className="panel"><h1>{me?.name}</h1><p>Community: {me?.community}</p><h2>{me?.reliability?.points??0} reliability points</h2><p>{me?.reliability?.events??0} recorded returns. On-time return +5, late return −2.</p></section>}
+{tab==='Profile'&&<section className="panel"><h1>{me?.name}</h1><p>Community: {me?.community_name||me?.community}</p><h2>{me?.reliability?.points??0} reliability points</h2><p>{me?.reliability?.events??0} recorded returns. On-time return +5, late return −2.</p></section>}
 </main></div>}

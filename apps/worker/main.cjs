@@ -843,8 +843,8 @@ async function processMarketplaceNegotiations(){
                 l.expires_at IS NOT NULL
                 AND l.expires_at<=clock_timestamp()
             )
-            OR buyer."communityId"<>n.community
-            OR seller."communityId"<>n.community
+            OR NOT EXISTS (SELECT 1 FROM community_memberships m WHERE m.member_id=n.buyer_id AND m.community_id=n.community)
+            OR NOT EXISTS (SELECT 1 FROM community_memberships m WHERE m.member_id=n.seller_id AND m.community_id=n.community)
         )
 
         ORDER BY n.expires_at,n.id
@@ -891,11 +891,9 @@ async function processMarketplaceNegotiations(){
                         AND l.expires_at<=clock_timestamp()
                     ) AS listing_expired,
 
-                    buyer."communityId"
-                        AS buyer_community,
+                    (SELECT community_id FROM community_memberships WHERE member_id=n.buyer_id AND community_id=n.community) AS buyer_community,
 
-                    seller."communityId"
-                        AS seller_community
+                    (SELECT community_id FROM community_memberships WHERE member_id=n.seller_id AND community_id=n.community) AS seller_community
 
                 FROM marketplace_negotiations n
 
@@ -1115,8 +1113,8 @@ async function processMarketplaceReceiptDeadlines(){
                     AS receipt_due_at,
                 r.item,
                 r.community,
-                b."communityId" AS buyer_community,
-                p."communityId" AS seller_community
+                (SELECT community_id FROM community_memberships WHERE member_id=e.borrower AND community_id=r.community) AS buyer_community,
+                (SELECT community_id FROM community_memberships WHERE member_id=e.provider AND community_id=r.community) AS seller_community
             FROM exchanges e
             JOIN requests r
                 ON r.id=e.request_id
